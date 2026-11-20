@@ -8,6 +8,9 @@
 #   dinnno review --with codex|claude PROMPT.md [-o OUT.md]
 #   dinnno res                             who uses this machine's GPU/RAM now, grouped by project
 #   dinnno gpu ls|where|run|hold|cancel|wait   GPU ledger and queue across machines (config/gpu_hosts.json)
+#   dinnno gpu request|grant               web-reserved hosts (tako): ask the user to reserve, then record it as holds
+#   dinnno hosts [HOST...]                 per machine: GPUs, workspace / data / env roots, notes, free disk
+#   dinnno data ls|where|add|rm-entry|check|import   atlas of datasets and public checkpoints across machines
 #   dinnno pivot scan [PROJECT_PATH]       read-only inventory before archiving a project (exit 3 = blockers)
 #   dinnno paper export|import ZIP|numbers|check [--bib]   manuscript sync with Overleaf, number macros, checks
 #   dinnno claude-pane NAME [--from PANE_ID] [--direction right|down] [-- CLAUDE_ARGS...]   fanout claude pane on the worker account; prints pane id
@@ -685,6 +688,8 @@ case "${1:-}" in
   pivot)  shift; cmd_pivot "$@";;
   paper)  shift; exec python3 "$HARNESS_DIR/scripts/dinnno_paper.py" "$@";;
   gpu)    shift; exec python3 "$HARNESS_DIR/scripts/dinnno_gpu.py" "$@";;
+  data)   shift; exec python3 "$HARNESS_DIR/scripts/dinnno_data.py" "$@";;
+  hosts)  shift; exec python3 "$HARNESS_DIR/scripts/dinnno_data.py" hosts "$@";;
   claude-pane) shift; cmd_claude_pane "$@";;
-  *) sed -n '2,13p' "$0"; exit 2;;
+  *) sed -n '2,16p' "$0"; exit 2;;
 esac

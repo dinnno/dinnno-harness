@@ -2,19 +2,24 @@
 """dinnno gpu — GPU ledger and queue shared by every session on every machine. Called as `dinnno gpu <cmd>`.
 
   ls [HOST...]                              GPUs, running / waiting runs, holds, GPU processes outside the ledger
-  where --mem G --hours H                   which host takes a run of that size now, or how far back in line it stands
+  where --mem G --hours H                   hosts whose GPU card holds --mem, smallest card tier first, each with its
+                                            current state (fits now / place in line / web reservation needed)
   run --host H --mem G --hours H [--gpu I] [--ram G] [--cwd PATH] [--prio N] [--project P] -- CMD...
                                             queue CMD on H; a waiter on H starts it when its turn comes and it fits
   hold --host H --mem G --from "YYYY-MM-DD HH:MM" --hours H [--gpu I] [--note TEXT] [--project P]
                                             reserve GPU memory for a time window (manual hosts: record a web reservation)
-  cancel --host H ID                        drop a waiting run or a hold
+  request --host H --gpus N --mem G --from "YYYY-MM-DD HH:MM"|now --hours H --why TEXT [--project P]
+                                            manual hosts only: ask the user to make a web reservation; shown at the top of ls
+  grant ID --gpu I[,J...] [--until "YYYY-MM-DD HH:MM"] [--host H]
+                                            the user reserved it on the web: turn request ID into holds on those GPUs
+  cancel --host H ID                        drop a waiting run, a hold or a request
   wait --host H ID [--until start|end] [--timeout S]
 
 --mem is the probe peak of the run; it starts only when the GPU has 1.5x that free (capped at the card size minus 1G),
 after reserving room for the runs ahead of it in line and for other projects' holds that overlap its --hours.
 The ledger lives on each GPU host (~/.dinnno/gpu/ledger.json) so runs launched from any machine share one queue.
 This file is piped to the host over ssh and run there as `_host <op>`; nothing is installed on the hosts.
-Hosts come from config/gpu_hosts.json ($DINNNO_GPU_HOSTS overrides).
+Hosts come from config/gpu_hosts.json ($DINNNO_GPU_HOSTS overrides); `where` ranks by the card memory written there.
 """
 from __future__ import annotations
 
@@ -119,6 +124,7 @@ def sweep(box):
     keep, now = [], time.time()
     for e in box["entries"]:
         if e["kind"] == "hold" and e["until"] <= now: continue
+        if e["kind"] == "req" and e["until"] <= now: history(e, ended=now, outcome="request expired, never granted"); continue
         if e["kind"] == "run" and not alive(e["waiter"]):
             if e["state"] == "wait": history(e, ended=now, outcome="waiter lost before start"); continue
             if not alive(e["pgid"], group=True): history(e, ended=now, outcome="exited, rc unknown"); continue
@@ -241,6 +247,14 @@ def op_submit(p):
             e["waiter"] = w.pid
             box["entries"].append(e)
             ahead = sum(1 for x in box["entries"] if x["kind"] == "run" and x["state"] == "wait") - 1
+    elif e["kind"] == "req":
+        if p["kind"] != "manual": raise SystemExit("request는 웹 예약 머신(kind=manual)에만 낸다")
+        if e["gpus"] > len(gidx): raise SystemExit(f"--gpus {e['gpus']}: 이 머신 GPU는 {len(gidx)}장이다")
+        if max(g["total"] for g in gs) < e["mem"]: raise SystemExit(f"--mem {e['mem']}G는 이 머신의 어느 GPU에도 안 들어간다")
+        with ledger() as box:
+            sweep(box)
+            box["entries"].append(e)
+            ahead = sum(1 for x in box["entries"] if x["kind"] == "req") - 1
     else:
         if e["gpu"] is None:
             if len(gidx) > 1: raise SystemExit(f"GPU가 {len(gidx)}장이다 — --gpu로 고른다")
@@ -272,7 +286,29 @@ def op_cancel(p):
     return {"id": p["id"]}
 
 
-HOST_OPS = {"status": op_status, "submit": op_submit, "cancel": op_cancel, "waiter": op_waiter}
+def op_grant(p):
+    gs, _ = snapshot()
+    gidx = [g["i"] for g in gs]
+    bad = [g for g in p["gpus"] if g not in gidx]
+    if bad: raise SystemExit(f"GPU{bad} 없음 (있는 것: {gidx})")
+    with ledger() as box:
+        sweep(box)
+        r = next((x for x in box["entries"] if x["id"] == p["id"] and x["kind"] == "req"), None)
+        if r is None: raise SystemExit(f"대기 중인 예약 요청이 아니다: {p['id']}")
+        until = p["until"] or r["until"]
+        if until <= r["from"]: raise SystemExit("--until이 요청 시작 시각보다 앞이다")
+        made = []
+        for g in p["gpus"]:
+            h = {"kind": "hold", "project": r["project"], "mem": r["mem"], "gpu": g, "from": r["from"], "until": until,
+                 "note": f"웹 예약 (요청 {r['id']}): {r['why']}", "id": secrets.token_hex(3), "created": time.time()}
+            box["entries"].append(h)
+            made.append(h["id"])
+        box["entries"].remove(r)
+    history(r, ended=time.time(), outcome=f"granted on GPU{p['gpus']} as holds {made}")
+    return {"holds": made, "asked": r["gpus"], "from": r["from"], "until": until, "project": r["project"]}
+
+
+HOST_OPS = {"status": op_status, "submit": op_submit, "cancel": op_cancel, "waiter": op_waiter, "grant": op_grant}
 
 
 # ---------------------------------------------------------------- client side
@@ -336,9 +372,13 @@ def gather(names):
 
 def show(h, st, err):
     head = {"queue": "장부·대기열", "manual": "웹 예약(사람)", "slurm": "Slurm"}[h["kind"]]
-    extra = " — ".join(x for x in (h.get("note", ""), dday(h)) if x)
+    extra = " — ".join(x for x in (h.get("notes", ""), dday(h)) if x)
     print(f"\n■ {h['name']} [{head}]" + (f" — {extra}" if extra else ""))
     if err: print(f"  접속 실패: {err}"); return
+    reqs = sorted((e for e in (st if isinstance(st, dict) else {}).get("entries", []) if e["kind"] == "req"), key=lambda e: e["created"])
+    if reqs: print(f"  예약 요청 (사용자 처리 대기) {len(reqs)}건 — 웹에서 예약한 뒤 dinnno gpu grant <id> --gpu <번호들>")
+    for e in reqs:
+        print(f"    요청 {e['id']} {e['project']:<14} GPU {e['gpus']}장 × {e['mem']:.0f}G  {fmt(e['from'])} ~ {fmt(e['until'])}  등록 {fmt(e['created'])} — {e['why']}")
     if h["kind"] == "slurm":
         for jid, name, state, used, limit, gres in st: print(f"  job {jid} {name} {state} {used}/{limit} {gres}")
         if not st: print("  내 job 없음")
@@ -348,7 +388,9 @@ def show(h, st, err):
     runs = [e for e in st["entries"] if e["kind"] == "run"]
     for e in sorted(runs, key=lambda e: e.get("started") or 0):
         if e["state"] == "run":
-            print(f"  실행  {e['id']} {e['project']:<14} GPU{e['gpu']} {e['mem']:.0f}G  시작 {fmt(e['started'])}  예상 종료 {fmt(e['started'] + e['hours'] * 3600)}")
+            over = st["now"] > e["started"] + e["hours"] * 3600
+            print(f"  실행  {e['id']} {e['project']:<14} GPU{e['gpu']} {e['mem']:.0f}G  시작 {fmt(e['started'])}  예상 종료 {fmt(e['started'] + e['hours'] * 3600)}"
+                  + ("  ⚠ 예상 종료 지남" if over else ""))
     waiting = sorted((e for e in runs if e["state"] == "wait"), key=lambda e: (-e["prio"], e["created"]))
     for k, e in enumerate(waiting, 1):  # display order; a run inside its own hold actually goes first (see plan)
         g = "?" if e["gpu"] is None else e["gpu"]
@@ -373,27 +415,70 @@ def cmd_ls(a):
         show(h, st, err)
 
 
+def card(h):
+    """Largest card memory (GB) in config/gpu_hosts.json `gpus`, or None when not written."""
+    return max((g["mem"] for g in h.get("gpus", [])), default=None)
+
+
+def gpu_label(h):
+    return " + ".join(f"{g['model']} {g['mem']:g}G ×{g['count']}" for g in h.get("gpus", [])) or "gpus 미기입"
+
+
+def live_line(h, st, a, now):
+    """(sort key, text) for one candidate host: fits now first, then shorter line."""
+    hyp = {"id": "?", "kind": "run", "state": "wait", "project": a.project or local_project(), "mem": a.mem,
+           "hours": a.hours, "gpu": None, "prio": 0, "created": now + 1}
+    fits = [g for g in st["gpus"] if g["total"] >= a.mem]
+    if not fits:
+        return (9, 0), f"실제 카드 {max(g['total'] for g in st['gpus']):.1f}G라 안 들어간다(config 값 확인)"
+    if h["kind"] == "manual":
+        end = now + a.hours * 3600
+        taken = {e["gpu"] for e in st["entries"] if e["kind"] == "hold" and e["from"] < end and e["until"] > now}
+        free = [f"GPU{g['i']}" for g in fits if g["total"] - g["used"] >= need(a.mem, g["total"]) and g["i"] not in taken]
+        mine = [e for e in st["entries"] if e["kind"] == "hold" and e["project"] == hyp["project"] and e["until"] > now]
+        reqs = sum(1 for e in st["entries"] if e["kind"] == "req")
+        own = f", 이 프로젝트 예약 {len(mine)}건 있음" if mine else ""
+        return (1, -len(free)), (f"웹 예약 필요 → dinnno gpu request --host {h['name']} --gpus N --mem {a.mem:g} --from <시각> --hours {a.hours:g} --why \"<plan과 이유>\""
+                                 f" — 지금 비고 그 시간대 예약도 없는 GPU {len(free)}장{(' (' + ', '.join(free) + ')') if free else ''}, 처리 대기 요청 {reqs}건{own}")
+    g = plan(st["entries"] + [hyp], st["gpus"], st["apps"], now, "queue").get("?")
+    if g is not None:
+        x = next(x for x in st["gpus"] if x["i"] == g)
+        return (0, -(x["total"] - x["used"])), f"지금 들어간다 — GPU{g}, 여유 {x['total'] - x['used']:.1f}G (필요 {need(a.mem, x['total']):.0f}G)"
+    ahead = sum(1 for e in st["entries"] if e["kind"] == "run" and e["state"] == "wait")
+    ends = sorted(e["started"] + e["hours"] * 3600 for e in st["entries"] if e["kind"] == "run" and e["state"] == "run")
+    return (2, ahead), f"줄 선다 — 앞 대기 {ahead}개, 장부 run 종료 예상 {', '.join(fmt(t) for t in ends) or '없음(장부 밖 점유가 비켜야 함)'}"
+
+
 def cmd_where(a):
-    proj, now = a.project or local_project(), time.time()
-    hyp = {"id": "?", "kind": "run", "state": "wait", "project": proj, "mem": a.mem, "hours": a.hours,
-           "gpu": None, "prio": 0, "created": now + 1}
-    for h, st, err in gather(list(hosts())):
-        tag = f"{h['name']:<8}"
-        if err: print(f"{tag} 접속 실패 — {err}"); continue
-        if h["kind"] == "slurm": print(f"{tag} Slurm(sbatch)로 낸다 — 내 job {len(st)}개, {dday(h)}"); continue
-        fits = [g for g in st["gpus"] if g["total"] >= a.mem]
-        if not fits: print(f"{tag} 안 들어감 (가장 큰 GPU {max(g['total'] for g in st['gpus']):.0f}G)"); continue
-        if h["kind"] == "manual":
-            free = [f"GPU{g['i']}({g['total'] - g['used']:.0f}G)" for g in st["gpus"] if g["total"] - g["used"] >= need(a.mem, g["total"])]
-            print(f"{tag} 웹 예약이 필요하다 — 지금 비어 보이는 GPU: {', '.join(free) or '없음'}"); continue
-        g = plan(st["entries"] + [hyp], st["gpus"], st["apps"], now, "queue").get("?")
-        if g is not None:
-            free = next(x for x in st["gpus"] if x["i"] == g)
-            print(f"{tag} 지금 들어간다 — GPU{g}, 여유 {free['total'] - free['used']:.1f}G (필요 {need(a.mem, free['total']):.0f}G)")
-            continue
-        ahead = sum(1 for e in st["entries"] if e["kind"] == "run" and e["state"] == "wait")
-        ends = [e["started"] + e["hours"] * 3600 for e in st["entries"] if e["kind"] == "run" and e["state"] == "run"]
-        print(f"{tag} 줄 선다 — 앞 대기 {ahead}개, 장부 run 종료 예상 {', '.join(fmt(t) for t in sorted(ends)) or '없음(장부 밖 점유가 비켜야 함)'}")
+    hs, now = hosts(), time.time()
+    pool = [h for h in hs.values() if h["kind"] != "slurm"]
+    unknown = [h for h in pool if card(h) is None]
+    fit = [h for h in pool if card(h) is not None and card(h) >= a.mem]
+    print(f"--mem {a.mem:g}G · {a.hours:g}h — GPU 메모리가 1순위다. 카드가 --mem 이상인 머신만 후보이고, 작은 카드 등급부터 보인다"
+          f"(큰 카드는 큰 run 몫으로 남긴다). 같은 등급 안에서는 지금 들어가는 쪽, 줄이 짧은 쪽이 위.")
+    if not fit and not unknown: print("\n들어가는 장부·웹 예약 머신이 없다.")
+    got = {h["name"]: (st, err) for h, st, err in gather([h["name"] for h in fit + unknown])} if fit + unknown else {}
+    for mem in sorted({card(h) for h in fit}):
+        tier = [h for h in fit if card(h) == mem]
+        print(f"\n■ {mem:g}G 등급 — {', '.join(sorted({g['model'] for h in tier for g in h['gpus'] if g['mem'] == mem}))}: "
+              f"probe {a.mem:g}G ×1.5 = {a.mem * 1.5:g}G 여유가 있어야 시작(카드 상한 {mem - 1:g}G)")
+        rows = []
+        for h in tier:
+            st, err = got[h["name"]]
+            key, text = ((8, 0), f"접속 실패 — {err}") if err else live_line(h, st, a, now)
+            rows.append((key, h, text))
+        for key, h, text in sorted(rows, key=lambda r: r[0]):
+            print(f"  {h['name']:<8} {text}")
+            if h.get("notes"): print(f"           ({h['notes']})")
+    for h in unknown:
+        st, err = got[h["name"]]
+        print(f"\n■ {h['name']} — config에 gpus가 없어 등급을 모른다: " + (f"접속 실패 — {err}" if err else live_line(h, st, a, now)[1]))
+    out = [f"{h['name']}({gpu_label(h)})" for h in pool if card(h) is not None and card(h) < a.mem]
+    if out: print(f"\n안 들어감: {', '.join(out)}")
+    for h in hs.values():
+        if h["kind"] == "slurm":
+            print(f"\n{h['name']}: Slurm(sbatch)로 낸다 — {gpu_label(h)}" + (f", {dday(h)}" if dday(h) else "")
+                  + ("" if card(h) is None or card(h) >= a.mem else " (카드가 작다)"))
 
 
 def parse_when(s):
@@ -423,6 +508,35 @@ def cmd_hold(a):
          "from": start, "until": start + a.hours * 3600, "note": a.note or ""}
     r = call(h, "submit", {"entry": e})
     print(f"{a.host} 예약: id {r['id']}, {e['project']} {a.mem:g}G {fmt(e['from'])} ~ {fmt(e['until'])}")
+
+
+def cmd_request(a):
+    h = hosts()[a.host]
+    if h["kind"] != "manual":
+        raise SystemExit(f"{a.host}는 {h['kind']} 머신이다 — request는 웹 예약 머신(manual)에만. "
+                         + ("장부 머신은 dinnno gpu run/hold로" if h["kind"] == "queue" else "Slurm은 sbatch로"))
+    if not a.why.strip(): raise SystemExit("--why에 plan과 이유를 적는다 — 사용자가 이걸 보고 웹 예약을 한다")
+    start = parse_when(a.start)
+    e = {"kind": "req", "project": a.project or local_project(), "gpus": a.gpus, "mem": a.mem, "gpu": None,
+         "from": start, "until": start + a.hours * 3600, "hours": a.hours, "why": a.why.strip()}
+    r = call(h, "submit", {"entry": e})
+    print(f"{a.host} 예약 요청: id {r['id']}, {e['project']} GPU {a.gpus}장 × {a.mem:g}G {fmt(e['from'])} ~ {fmt(e['until'])}"
+          f" (앞선 요청 {r['ahead']}건)")
+    print(f"사용자에게 알린다: 웹 예약 후 `dinnno gpu grant {r['id']} --gpu <번호들>` (dinnno gpu ls {a.host} 맨 위에 보인다)")
+
+
+def cmd_grant(a):
+    hs = hosts()
+    if a.host: h = hs[a.host]
+    else:
+        manual = [x for x in hs.values() if x["kind"] == "manual"]
+        if len(manual) != 1: raise SystemExit("웹 예약 머신이 하나가 아니다 — --host로 고른다")
+        h = manual[0]
+    try: gpus = [int(x) for x in a.gpu.split(",") if x.strip()]
+    except ValueError: raise SystemExit(f"--gpu는 2,3 처럼 쉼표로: {a.gpu}")
+    r = call(h, "grant", {"id": a.id, "gpus": gpus, "until": parse_when(a.until) if a.until else None})
+    print(f"{h['name']}: 요청 {a.id} → 예약 {', '.join(r['holds'])} ({r['project']}, GPU{gpus}, {fmt(r['from'])} ~ {fmt(r['until'])})")
+    if len(gpus) != r["asked"]: print(f"주의: 요청은 {r['asked']}장이었는데 {len(gpus)}장을 기록했다")
 
 
 def cmd_cancel(a):
@@ -465,6 +579,14 @@ def main():
                   ("--gpu", {"type": int}), ("--note", {}), ("--project", {})]:
         s.add_argument(k, **kw)
     s.set_defaults(fn=cmd_hold)
+    s = sub.add_parser("request")
+    for k, kw in [("--host", {"required": True}), ("--gpus", {"type": int, "default": 1}), ("--mem", {"type": float, "required": True}),
+                  ("--from", {"dest": "start", "required": True}), ("--hours", {"type": float, "required": True}),
+                  ("--why", {"required": True}), ("--project", {})]:
+        s.add_argument(k, **kw)
+    s.set_defaults(fn=cmd_request)
+    s = sub.add_parser("grant"); s.add_argument("id"); s.add_argument("--gpu", required=True); s.add_argument("--until")
+    s.add_argument("--host"); s.set_defaults(fn=cmd_grant)
     s = sub.add_parser("cancel"); s.add_argument("--host", required=True); s.add_argument("id"); s.set_defaults(fn=cmd_cancel)
     s = sub.add_parser("wait"); s.add_argument("--host", required=True); s.add_argument("id")
     s.add_argument("--until", choices=["start", "end"], default="end"); s.add_argument("--timeout", type=float, default=86400)

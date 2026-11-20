@@ -15,6 +15,8 @@ description: dinnno 연구 프로젝트(docs/RESEARCH_SPEC.md가 있는 레포)�
 
 그다음 읽는다: `docs/RESEARCH_SPEC.md`(§1 thesis, §4 비교 축) · `docs/ARCHITECTURE.md` · `docs/progress.md`의 헤더·타임라인·Matrix와 미체크 결정 큐 · `docs/LEARNINGS.md`의 "현재 유효" 절 · 진행 중인 `docs/plans/plan_v{N}_*.md`. 옛 plan/done, 세션 로그, 이력 절은 필요한 항목만 grep한다. check가 50K 초과로 표시한 파일은 통째로 읽지 않는다. check가 "v4 이관 필요"로 알린 절이나 파일은 그 세션에서 신설을 제안한다.
 
+새 프로젝트이거나 이 머신에서 처음 작업하면 `dinnno hosts <이 머신>`(workspace·데이터·env 위치, 디스크 여유)과 `dinnno data ls --project <프로젝트>`(이 프로젝트가 쓰는 데이터가 어느 머신에 있는지)를 본다.
+
 ## 2. 단위 확인 (사용자 confirm 한 번)
 
 현황을 몇 문장으로 말하고 하나를 추천한다.

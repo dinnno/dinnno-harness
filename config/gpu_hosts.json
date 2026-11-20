@@ -1,11 +1,184 @@
 {
-  "_doc": "dinnno gpu 의 머신 프로파일. kind: queue = 장부·대기열로 자리를 나눈다 / manual = 사람이 외부(웹)에서 예약하고 장부엔 hold로 기록만 / slurm = 스케줄러에 맡기고 현황만 본다. hostname은 그 머신의 `hostname` 출력(로컬 판별용). until은 사용 종료일.",
-  "hosts": [
-    {"name": "jun",     "ssh": "jun",     "hostname": "jun",                  "kind": "queue"},
-    {"name": "prime",   "ssh": "prime",   "hostname": "prime",                "kind": "queue"},
-    {"name": "prime2",  "ssh": "prime2",  "hostname": "prime-ws",             "kind": "queue"},
-    {"name": "prime4",  "ssh": "prime4",  "hostname": "user-X870E-AORUS-PRO", "kind": "queue"},
-    {"name": "tako",    "ssh": "tako",    "hostname": "tako",                 "kind": "manual", "note": "공용 서버. GPU는 사용자가 웹에서 직접 예약한다"},
-    {"name": "hangang", "ssh": "hangang", "hostname": "glogin03",             "kind": "slurm",  "until": "2026-11-22"}
-  ]
+ "_doc": "머신 프로파일. dinnno gpu·dinnno hosts·dinnno data가 같이 읽는다. name = ssh 별칭이자 장부 이름. kind: queue = 장부·대기열로 자리를 나눈다 / manual = 사람이 외부(웹)에서 예약하고 팀장은 dinnno gpu request로 요청, 사용자가 예약하면 grant로 hold가 된다 / slurm = 스케줄러에 맡기고 현황만 본다. hostname은 그 머신의 `hostname` 출력(로컬 판별용). until은 사용 종료일. gpus = [{model, mem(카드 한 장의 GB), count}] — dinnno gpu where의 메모리 등급이 이 값에서 나온다. workspace = 레포를 두는 루트들, data_root = 데이터셋·공개 체크포인트를 두는 루트들, env_root = conda env·venv 루트들(모두 그 머신의 절대 경로 목록, 모르면 빈 목록 — 팀장이 조사 결과로 채운다). notes = 새 프로젝트 팀장이 이 머신에서 알아야 할 것(dinnno gpu ls 머리줄과 dinnno hosts에 보인다).",
+ "hosts": [
+  {
+   "name": "jun",
+   "ssh": "jun",
+   "hostname": "jun",
+   "kind": "queue",
+   "gpus": [
+    {
+     "model": "RTX 5090",
+     "mem": 32,
+     "count": 1
+    }
+   ],
+   "workspace": [
+    "/home/jun/Workspace",
+    "/mnt/hdd1/kist-vtdp-wrapper"
+   ],
+   "data_root": [
+    "/home/jun/data",
+    "/mnt/hdd1",
+    "/media/jun/Extreme SSD/dataset",
+    "/media/jun/Extreme SSD1/Dataset",
+    "/media/jun/jun_1",
+    "/media/jun/jun_2"
+   ],
+   "env_root": [
+    "/home/jun/miniforge3/envs",
+    "/home/jun/.venvs"
+   ],
+   "notes": "사용자 데스크톱, CPU가 가장 약하다. 레포는 ~/Workspace/dinnno-research-wrapper/researches/<프로젝트>(wrapper submodule)에 둔다. 작은 데이터·체크포인트는 /home/jun/data(NVMe), 큰 공개 데이터는 /mnt/hdd1과 외장에 이미 있다. /mnt/hdd1은 ntfs3라 작은 파일 대량 쓰기 금지(커널 BUG 이력), Extreme SSD 둘은 exfat라 심링크·권한이 안 되고, 외장으로 옮기는 MOVE는 하지 않는다"
+  },
+  {
+   "name": "prime",
+   "ssh": "prime",
+   "hostname": "prime",
+   "kind": "queue",
+   "gpus": [
+    {
+     "model": "RTX 4090",
+     "mem": 24,
+     "count": 1
+    }
+   ],
+   "workspace": [
+    "/home/chanyoung/Workspace",
+    "/home/chanyoung/isaac_ws",
+    "/home/chanyoung/pi_touch",
+    "/home/chanyoung/touch4d_v40_train",
+    "/home/chanyoung/touch4d_b2d"
+   ],
+   "data_root": [
+    "/home/chanyoung/Workspace/AnyDexRetarget/data",
+    "/home/chanyoung/touch4d_b2d/dex2bench_dataset",
+    "/home/chanyoung/.cache/huggingface"
+   ],
+   "env_root": [
+    "/home/chanyoung/miniconda3/envs",
+    "/home/chanyoung/touch4d_b2d/envs"
+   ],
+   "notes": "계정이 chanyoung이다(홈 /home/chanyoung, user 아님). 디스크는 / 하나(NVMe, 11-20 91%)라 큰 데이터는 두지 않는다. 새 레포는 /home/chanyoung/Workspace/<프로젝트>에 둔다(기존 프로젝트는 홈 바로 아래에 흩어져 있다)"
+  },
+  {
+   "name": "prime2",
+   "ssh": "prime2",
+   "hostname": "prime-ws",
+   "kind": "queue",
+   "gpus": [
+    {
+     "model": "RTX 5090",
+     "mem": 32,
+     "count": 2
+    }
+   ],
+   "workspace": [
+    "/home/user/data0/sangjun_noh",
+    "/home/user/prime/sangjun_noh/workspaces",
+    "/home/user/Workspace"
+   ],
+   "data_root": [
+    "/home/user/data0/sangjun_noh/datasets",
+    "/home/user/data",
+    "/home/user/prime/sangjun_noh/dataset",
+    "/home/user/.cache/huggingface/hub",
+    "/home/user/prime/sangjun_noh/hf_cache/hub"
+   ],
+   "env_root": [
+    "/home/user/miniforge3/envs",
+    "/home/user/miniconda3/envs",
+    "/home/user/prime/sangjun_noh/envs"
+   ],
+   "notes": "/는 NVMe 94%라 레포와 큰 데이터는 HDD /home/user/data0/sangjun_noh(7.3T)에 둔다. 공개 데이터셋 공용 자리는 data0/sangjun_noh/datasets. ~/sangjun_noh는 data0/sangjun_noh 심링크. /home/user/prime/sangjun_noh/dinnno-research-wrapper는 오래된 사본이라 최신 여부를 프로젝트별로 확인한다. HF 캐시가 ~/.cache와 prime/sangjun_noh/hf_cache 두 곳에 있다"
+  },
+  {
+   "name": "prime4",
+   "ssh": "prime4",
+   "hostname": "user-X870E-AORUS-PRO",
+   "kind": "queue",
+   "gpus": [
+    {
+     "model": "RTX PRO 6000",
+     "mem": 96,
+     "count": 1
+    }
+   ],
+   "workspace": [
+    "/home/user/Workspace",
+    "/home/user/touch4d_b2d",
+    "/home/user/sangjun_noh"
+   ],
+   "data_root": [
+    "/home/user/Workspace/touch4d/data",
+    "/home/user/Workspace/AnyDexRetarget/data",
+    "/home/user/touch4d_b2d/dex2bench_dataset",
+    "/home/user/Workspace/touch4d/hf",
+    "/home/user/.cache/huggingface"
+   ],
+   "env_root": [
+    "/home/user/miniforge3/envs",
+    "/home/user/Workspace/touch4d_ext/envs"
+   ],
+   "notes": "48G를 넘는 run(큰 모델 full fine-tune 등)은 여기뿐이다. 디스크는 / 하나(NVMe, 11-20 83%). 레포는 /home/user/Workspace/<프로젝트>, 데이터는 그 프로젝트 data/ 아래(PVDB 270G가 Workspace/touch4d/data/pvdb). 수백 G를 받기 전에 여유를 먼저 본다"
+  },
+  {
+   "name": "tako",
+   "ssh": "tako",
+   "hostname": "tako",
+   "kind": "manual",
+   "gpus": [
+    {
+     "model": "RTX 6000 Ada",
+     "mem": 48,
+     "count": 10
+    }
+   ],
+   "workspace": [
+    "/data-prime/sangjun_noh",
+    "/data-prime/AnyDexRetarget",
+    "/data-prime/touch4d",
+    "/data-prime/workspace/hoi-sam"
+   ],
+   "data_root": [
+    "/data-prime/touch4d",
+    "/data-prime/sangjun_noh/touch4d",
+    "/data-prime/sangjun_noh/ArtJepa/data",
+    "/data-prime/AnyDexRetarget/data"
+   ],
+   "env_root": [
+    "/data-prime/envs",
+    "/data-prime/sangjun_noh/envs"
+   ],
+   "notes": "공용 서버, GPU는 사용자가 웹에서 예약한다(dinnno gpu request). 홈 /home/tako는 97% 차 있어 쓰지 않는다: 레포·데이터·env·HF 캐시는 /data-prime/sangjun_noh/<프로젝트> 아래(22T HDD)에 둔다. 다른 사용자의 /data-prime 디렉토리는 보지 않는다. GPU당 300W 상한·느린 CPU라 큰 env GPU 시뮬레이션 RL은 prime2 5090보다 약 2.7배 느리다(작은 env는 비슷, 11-20 실측)"
+  },
+  {
+   "name": "hangang",
+   "ssh": "hangang",
+   "hostname": "glogin03",
+   "kind": "slurm",
+   "until": "2026-11-22",
+   "gpus": [
+    {
+     "model": "GH200",
+     "mem": 144,
+     "count": 2
+    }
+   ],
+   "workspace": [
+    "/scratch/t524a03/workspace"
+   ],
+   "data_root": [
+    "/scratch/t524a03/workspace/touch4d/dataset",
+    "/scratch/t524a03/workspace/touch4d/hf",
+    "/scratch/t524a03/workspace/touch4d/weights",
+    "/scratch/t524a03/datasets"
+   ],
+   "env_root": [
+    "/home01/t524a03/miniforge3/envs",
+    "/scratch/t524a03/workspace/touch4d/envs"
+   ],
+   "notes": "2026-11-22 사용 종료라 새 프로젝트는 쓰지 않는다. 레포·데이터는 /scratch/t524a03/workspace, 홈 /home01/t524a03은 작게 쓴다. /home01·/scratch는 공용 파일시스템이라 df 수치는 계정 사용량이 아니다. Slurm(sbatch), 노드당 GH200 2장, python3은 3.6"
+  }
+ ]
 }
