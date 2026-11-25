@@ -7,7 +7,7 @@
 | 층 | 파일 | 하는 일 |
 |---|---|---|
 | 규약 | `AGENTS.md` (1페이지) | 멈추는 지점, 코드 규칙, 보고 스타일. 세 런타임이 같은 파일을 읽는다 |
-| 스킬 | `skills/*/SKILL.md` | `harness`(세션 진입) · `close`(근거 확인 후 마감) · `plan-redteam`(다른 모델의 plan 격추) · `loop`(opt-in 반복) · `fanout`(pane에 일 분담) · `pivot`(가설 변경·계승·대기·보관과 계보 카드) · `paper`(논문 원고: 개괄 메모 → tex 라운드, 수치 매크로, 섹션 검토, Overleaf zip 동기화) · `vis`(시각화 보관) · `research-second-brain`(문헌 위키 조회) · `bro`(쉬운 말 재설명) |
+| 스킬 | `skills/*/SKILL.md` | `harness`(세션 진입) · `close`(근거 확인 후 마감) · `plan-redteam`(다른 모델의 plan 격추) · `loop`(opt-in 반복) · `fanout`(pane에 일 분담) · `close-pane`(메인 팀장이 끝난 팀장2·팀원 pane·fo- tab 거두기) · `pivot`(가설 변경·계승·대기·보관과 계보 카드) · `paper`(논문 원고: 개괄 메모 → tex 라운드, 수치 매크로, 섹션 검토, Overleaf zip 동기화) · `vis`(시각화 보관) · `research-second-brain`(문헌 위키 조회) · `bro`(쉬운 말 재설명) |
 | 스크립트 | `scripts/dinnno` | `check`(상태·크기·싱크) · `gates`(plan 게이트 실행) · `tidy`(산출물 정리) · `review`(다른 모델 검토 호출) · `res`(프로젝트별 GPU·RAM 점유) · `pivot scan`(보관 전 인벤토리) · `paper`(Overleaf export/import, 수치 매크로 생성, 원고 점검) · `claude-pane`(fanout claude 팀원을 prime 계정 pane으로 띄움) · `gpu`(머신 간 GPU 장부·대기열·예약, 머신 목록은 `config/gpu_hosts.json`) |
 | 스크립트 | `scripts/dinnno_gpu.py` · `scripts/dinnno_data.py` | `gpu where`(GPU 메모리 등급 우선 머신 추천) · `gpu request\|grant`(tako 웹 예약 요청 → 사용자 예약 후 hold) · `hosts`(머신별 GPU·workspace·데이터·env 루트·notes·디스크 여유) · `data ls\|where\|add\|rm-entry\|check\|import`(데이터·공개 체크포인트 지도, 머신마다 `~/.dinnno/data/atlas.jsonl`). 머신 프로파일은 `config/gpu_hosts.json` |
 | 스킬 | `skills/gpu-status` · `skills/data-atlas` | GPU 현황·예약 요약과 머신 고르는 메모리 기준표 · 데이터를 받기 전 확인·받은 뒤 등록과 머신 지도 |
