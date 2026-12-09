@@ -1,0 +1,61 @@
+{
+ "_comment": "한강 차선 설정. null·TODO는 계정이 나온 날 채운다(lanectl check). 시간 단위는 초.",
+ "account": null,
+ "hg": "/scratch/{account}",
+ "root": "{hg}/shared/lanes",
+ "ssh": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "hangang"],
+ "remote_python": "python3",
+ "partition": "natStr",
+ "comment": "field=TODO;appl=TODO",
+ "gres": "--gres=gpu:{gpus}",
+ "sbatch_extra": [],
+ "gpus_per_node": null,
+ "gpu_mem_gb": 144,
+ "node_ram_gb": null,
+ "max_runs_per_gpu": 1,
+ "max_jobs": 5,
+ "walltime": "24:00:00",
+ "stop_margin_s": 1200,
+ "save_timeout_s": 600,
+ "done_grace_s": 30,
+ "tick_s": 30,
+ "check_every_s": 60,
+ "idle_exit_s": 1800,
+ "min_segment_s": 3600,
+ "end": "2026-12-31T20:00:00",
+ "sacct_start": "2026-12-14",
+ "lanes": [
+  {"id": 1, "owner": "AnyDexRetarget"},
+  {"id": 2, "owner": "AnyDexRetarget"},
+  {"id": 3, "owner": "AnyDexRetarget"},
+  {"id": 4, "owner": "haptic-play"},
+  {"id": 5, "owner": "WrenchPlay", "lend_to": ["AnyDexRetarget"]}
+ ],
+ "projects": {
+  "AnyDexRetarget": {
+   "dir": "{hg}/AnyDexRetarget",
+   "collect": [
+    {"dest": "jun:/home/jun/Workspace/dinnno-research-wrapper/researches/AnyDexRetarget/runs/hangang/{run}/",
+     "include": ["train.log", "*.json", "success/**", "eval*/**"], "when": "always"},
+    {"dest": "prime2:/home/user/data0/sangjun_noh/AnyDexRetarget_hangang/{run}/",
+     "include": ["final/**"], "when": "done"}
+   ]
+  },
+  "haptic-play": {
+   "dir": "{hg}/haptic-play",
+   "collect": []
+  },
+  "WrenchPlay": {
+   "dir": "{hg}/WrenchPlay",
+   "collect": [
+    {"dest": "jun:/home/jun/Workspace/dinnno-research-wrapper/researches/WrenchPlay/runs/hangang/{run}/",
+     "include": ["**/*.json", "**/events.out.tfevents.*"], "when": "always"}
+   ]
+  }
+ },
+ "dest_ssh": ["ssh", "-o", "BatchMode=yes"],
+ "local_host": "jun",
+ "state_dir": "~/.dinnno/hangang/lanes",
+ "keeper_every_s": 120,
+ "collect_hour": 6
+}

@@ -1,0 +1,538 @@
+"""한강 차선(lane) 공용 부품: 설정, 경로, 줄·run 상태 파일, 프로세스 추적, Slurm 호출.
+
+한강 노드의 시스템 python3(3.6 이상)에서도 돌아야 하므로 표준 라이브러리만 쓰고 3.7+ 문법을 피한다.
+
+한강 쪽 배치(root = {hg}/shared/lanes):
+  config.json                 jun의 설정 사본(lanectl deploy가 올린다)
+  bin/                        이 디렉토리의 코드 사본
+  queue/<project>/<prio>-<t>-<name>   줄 표(ticket). prio 0 = 이어받기·재시도, 1 = 새 run. 이름순으로 꺼낸다
+  runs/<project>/<name>/      entry.json(프로젝트가 넣은 항목), state.json(도구가 쓰는 상태), run.log, CANCEL
+  lanes/<id>/state.json       칸 상태(job, 구간, 슬롯별 run), HOLD(있으면 재제출 안 함)
+  logs/                       lane<id>-<job>.out, events-lane<id>.jsonl
+"""
+import datetime
+import getpass
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+LIVE = ("PENDING", "RUNNING", "CONFIGURING", "REQUEUED", "RESIZING", "SUSPENDED", "COMPLETING")
+FINAL = ("done", "failed", "watch_stop", "cancelled")
+
+DEFAULTS = {
+    "partition": "natStr",
+    "gres": "--gres=gpu:{gpus}",
+    "sbatch_extra": [],
+    "max_runs_per_gpu": 1,
+    "max_jobs": 5,
+    "walltime": "24:00:00",
+    "stop_margin_s": 1200,
+    "save_timeout_s": 600,
+    "done_grace_s": 30,
+    "tick_s": 30,
+    "check_every_s": 60,
+    "check_timeout_s": 120,
+    "idle_exit_s": 1800,
+    "min_segment_s": 3600,
+    "end": "2026-12-31T20:00:00",
+    "remote_python": "python3",
+    "dest_ssh": ["ssh", "-o", "BatchMode=yes"],
+    "local_host": "jun",
+    "state_dir": "~/.dinnno/hangang/lanes",
+    "keeper_every_s": 120,
+    "collect_hour": 6,
+}
+
+
+# ---------------------------------------------------------------- 설정
+
+def load_config(path):
+    with open(path) as f:
+        return resolve(json.load(f))
+
+
+def resolve(cfg):
+    for k, v in DEFAULTS.items():
+        cfg.setdefault(k, v)
+    acct = cfg.get("account") or "ACCOUNT"
+    hg = (cfg.get("hg") or "/scratch/{account}").replace("{account}", acct)
+
+    def ex(s):
+        return s.replace("{account}", acct).replace("{hg}", hg)
+
+    cfg["hg"] = hg
+    cfg["root"] = ex(cfg.get("root") or "{hg}/shared/lanes")
+    for p, pc in cfg["projects"].items():
+        pc["dir"] = ex(pc.get("dir") or "{hg}/" + p)
+        pc.setdefault("collect", [])
+    for lane in cfg["lanes"]:
+        lane.setdefault("lend_to", [])
+    cfg["state_dir"] = os.path.expanduser(cfg["state_dir"])
+    return cfg
+
+
+def lane_cfg(cfg, lid):
+    for lane in cfg["lanes"]:
+        if lane["id"] == lid:
+            return lane
+    raise SystemExit("칸 %s 없음" % lid)
+
+
+def hms_to_s(s):
+    parts = [int(x) for x in s.replace("-", ":").split(":")]
+    if "-" in s:  # D-HH:MM:SS
+        d, h, m, sec = parts
+        return ((d * 24 + h) * 60 + m) * 60 + sec
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, sec = parts
+    return (h * 60 + m) * 60 + sec
+
+
+def s_to_hms(s):
+    s = int(s)
+    return "%d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60)
+
+
+def end_epoch(cfg):
+    return time.mktime(datetime.datetime.strptime(cfg["end"], "%Y-%m-%dT%H:%M:%S").timetuple())
+
+
+def slots_per_node(cfg):
+    return cfg["gpus_per_node"] * cfg["max_runs_per_gpu"]
+
+
+# ---------------------------------------------------------------- 파일
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj):
+    d = os.path.dirname(path)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def run_dir(root, proj, name):
+    return os.path.join(root, "runs", proj, name)
+
+
+def lane_dir(root, lid):
+    return os.path.join(root, "lanes", str(lid))
+
+
+def event(root, lid, **kv):
+    kv["t"] = round(time.time(), 2)
+    kv["lane"] = lid
+    d = os.path.join(root, "logs")
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    with open(os.path.join(d, "events-lane%s.jsonl" % lid), "a") as f:
+        f.write(json.dumps(kv, ensure_ascii=False) + "\n")
+
+
+def load_run(root, proj, name):
+    d = run_dir(root, proj, name)
+    return read_json(os.path.join(d, "entry.json")), read_json(os.path.join(d, "state.json"))
+
+
+def save_state(root, proj, name, state):
+    state["updated"] = round(time.time(), 2)
+    write_json(os.path.join(run_dir(root, proj, name), "state.json"), state)
+
+
+def all_runs(root):
+    out = []
+    base = os.path.join(root, "runs")
+    for proj in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        for name in sorted(os.listdir(os.path.join(base, proj))):
+            e, s = load_run(root, proj, name)
+            if e and s:
+                out.append((proj, name, e, s))
+    return out
+
+
+# ---------------------------------------------------------------- 줄
+
+def enqueue(root, proj, name, prio):
+    """prio 0 = 이어받기·재시도(줄 앞), 1 = 새 run."""
+    d = os.path.join(root, "queue", proj)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    tmp = os.path.join(d, ".tmp-%s-%d" % (name, os.getpid()))
+    open(tmp, "w").close()
+    os.replace(tmp, os.path.join(d, "%d-%020.6f-%s" % (prio, time.time(), name)))
+
+
+def tickets(root, proj):
+    d = os.path.join(root, "queue", proj)
+    if not os.path.isdir(d):
+        return []
+    return [(f, f.split("-", 2)[2]) for f in sorted(os.listdir(d)) if not f.startswith(".")]
+
+
+def claim(root, proj, fname, who):
+    """줄 표를 원자적으로 가져온다(rename). 다른 칸이 먼저 가져갔으면 False."""
+    d = os.path.join(root, "queue", ".claimed")
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    dst = os.path.join(d, "%s--%s--%s" % (proj, fname, who))
+    try:
+        os.rename(os.path.join(root, "queue", proj, fname), dst)
+    except OSError:
+        return False
+    os.remove(dst)
+    return True
+
+
+def drop_ticket(root, proj, name):
+    for f, n in tickets(root, proj):
+        if n == name and claim(root, proj, f, "rm"):
+            return True
+    return False
+
+
+def requeue(root, proj, name, state, prio, why, lid=None):
+    state.update(status="queued", lane=None, job_id=None, gpu=None, pgid=None, token=None)
+    state.setdefault("history", []).append([round(time.time()), "requeue", why])
+    save_state(root, proj, name, state)
+    enqueue(root, proj, name, prio)
+    if lid is not None:
+        event(root, lid, ev="requeue", run="%s/%s" % (proj, name), why=why)
+
+
+# ---------------------------------------------------------------- 항목
+
+ENTRY_FIELDS = {
+    "name": str, "cmd": str, "resume_cmd": str, "cwd": str, "out": str,
+    "gpu_mem_gb": (int, float), "ram_gb": (int, float), "hours": (int, float), "max_hours": (int, float),
+    "done_check": str, "fail_check": str, "save_check": str, "on_stop": str, "stop_signal": str,
+    "watch": dict, "retries": int, "collect": list, "env": dict, "note": str,
+}
+
+
+def check_entry(cfg, proj, e):
+    """항목을 검사하고 기본값을 채운다. 틀리면 SystemExit(메시지)."""
+    if proj not in cfg["projects"]:
+        raise SystemExit("모르는 프로젝트 %s (설정의 projects: %s)" % (proj, ", ".join(cfg["projects"])))
+    bad = [k for k in e if k not in ENTRY_FIELDS]
+    if bad:
+        raise SystemExit("모르는 항목 키: %s" % ", ".join(bad))
+    for k in ("name", "cmd", "gpu_mem_gb", "ram_gb"):
+        if k not in e:
+            raise SystemExit("필수 키 없음: %s" % k)
+    for k, t in ENTRY_FIELDS.items():
+        if k in e and not isinstance(e[k], t):
+            raise SystemExit("%s 형식이 틀림" % k)
+    if not NAME_RE.match(e["name"]):
+        raise SystemExit("이름은 영숫자·._- 만: %r" % e["name"])
+    if e["gpu_mem_gb"] > cfg["gpu_mem_gb"]:
+        raise SystemExit("GPU 메모리 %sG > 카드 %sG" % (e["gpu_mem_gb"], cfg["gpu_mem_gb"]))
+    if e["ram_gb"] > cfg["node_ram_gb"]:
+        raise SystemExit("호스트 RAM %sG > 노드 %sG" % (e["ram_gb"], cfg["node_ram_gb"]))
+    e.setdefault("cwd", cfg["projects"][proj]["dir"])
+    e.setdefault("out", ".")
+    e.setdefault("retries", 1)
+    e.setdefault("on_stop", "signal")
+    e.setdefault("stop_signal", "USR1")
+    if e["on_stop"] not in ("signal", "kill"):
+        raise SystemExit("on_stop은 signal 또는 kill")
+    if not hasattr(signal, "SIG" + e["stop_signal"]):
+        raise SystemExit("모르는 신호 %s" % e["stop_signal"])
+    w = e.get("watch")
+    if w is not None:
+        if "cmd" not in w or "every_min" not in w:
+            raise SystemExit("watch에는 cmd와 every_min이 필요")
+        w.setdefault("stop_exit", 10)
+    return e
+
+
+def out_path(e):
+    return os.path.normpath(os.path.join(e["cwd"], e["out"]))
+
+
+def add_run(cfg, proj, e):
+    e = check_entry(cfg, proj, e)
+    root = cfg["root"]
+    d = run_dir(root, proj, e["name"])
+    old = read_json(os.path.join(d, "state.json"))
+    if old and old["status"] not in FINAL:
+        raise SystemExit("%s/%s 는 이미 %s 상태다" % (proj, e["name"], old["status"]))
+    if old:
+        raise SystemExit("%s/%s 는 이미 끝난 이름(%s)이다. 다른 이름을 쓰거나 lanectl retry" % (proj, e["name"], old["status"]))
+    write_json(os.path.join(d, "entry.json"), e)
+    save_state(root, proj, e["name"], {"status": "queued", "attempts": 0, "launches": 0, "segments": 0,
+                                       "first_start": None, "gpu_hours": 0.0, "lane": None, "job_id": None,
+                                       "added": round(time.time()), "history": []})
+    enqueue(root, proj, e["name"], 1)
+    return e
+
+
+# ---------------------------------------------------------------- 프로세스
+
+def scan_procs():
+    """이 사용자 프로세스의 pid -> (pgid, LANE_TOKEN). 좀비는 뺀다."""
+    out = {}
+    uid = os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + pid).st_uid != uid:
+                continue
+            with open("/proc/%s/stat" % pid) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            if fields[0] == "Z":
+                continue
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                m = re.search(rb"(?:^|\0)LANE_TOKEN=([^\0]*)", f.read())
+            out[int(pid)] = (int(fields[2]), m.group(1).decode() if m else None)
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
+
+
+def members(procs, pgid, token):
+    return [p for p, (g, t) in procs.items() if g == pgid or (token and t == token)]
+
+
+def kill_run(pgid, token):
+    """프로세스 그룹과, 그룹을 빠져나간(setsid) 같은 토큰 프로세스에 SIGKILL."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+    for p in members(scan_procs(), pgid, token):
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def signal_run(pgid, token, sig):
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+    for p, (g, t) in scan_procs().items():
+        if g != pgid and token and t == token:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+
+
+def sh(cmd, cwd=None, env=None, timeout=120):
+    """셸 명령의 종료 코드. 시간 초과는 -1."""
+    try:
+        return subprocess.run(["bash", "-c", cmd], cwd=cwd, env=env, timeout=timeout,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except subprocess.TimeoutExpired:
+        return -1
+
+
+# ---------------------------------------------------------------- Slurm
+
+def user():
+    return os.environ.get("USER") or getpass.getuser()
+
+
+def my_jobs():
+    r = subprocess.run(["squeue", "-h", "-u", user(), "-o", "%i|%j|%T"], stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True)
+    if r.returncode:
+        raise RuntimeError("squeue 실패: " + r.stderr.strip())
+    jobs = []
+    for line in r.stdout.splitlines():
+        if line.strip():
+            i, n, s = line.split("|")[:3]
+            jobs.append({"id": i, "name": n, "state": s})
+    return jobs
+
+
+def sbatch_argv(cfg, lid, segment, dependency=None):
+    """칸 job의 sbatch 인자. 시간은 끝 날짜에 맞춰 자른다. 너무 짧으면 None."""
+    left = end_epoch(cfg) - time.time() - 600
+    t = min(hms_to_s(cfg["walltime"]), left)
+    if t < cfg["min_segment_s"] or t <= cfg["stop_margin_s"]:
+        return None
+    root = cfg["root"]
+    argv = ["sbatch", "-J", "lane%d" % lid, "-p", cfg["partition"], "--comment=" + cfg["comment"],
+            "--time=" + s_to_hms(t), "--signal=B:USR1@%d" % cfg["stop_margin_s"],
+            cfg["gres"].format(gpus=cfg["gpus_per_node"]),
+            "-o", os.path.join(root, "logs", "lane%d-%%j.out" % lid),
+            "--export=ALL,LANES_ROOT=%s,LANE_SEGMENT=%d,LANE_TIME_S=%d" % (root, segment, t)]
+    argv += cfg["sbatch_extra"]
+    if dependency:
+        argv.append("--dependency=afterany:%s" % dependency)
+    return argv + [os.path.join(root, "bin", "lane.sbatch"), str(lid)]
+
+
+def submit_lane(cfg, lid, segment, dependency=None):
+    """(성공, 메시지). 한강 규칙대로 /scratch 아래(root)에서 낸다."""
+    if os.path.exists(os.path.join(lane_dir(cfg["root"], lid), "HOLD")):
+        return False, "HOLD"
+    argv = sbatch_argv(cfg, lid, segment, dependency)
+    if argv is None:
+        return False, "끝 날짜(%s)까지 남은 시간이 구간 최소보다 짧다" % cfg["end"]
+    if not os.path.isdir(os.path.join(cfg["root"], "logs")):
+        os.makedirs(os.path.join(cfg["root"], "logs"))
+    r = subprocess.run(argv, cwd=cfg["root"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True)
+    m = re.search(r"(\d+)", r.stdout)
+    if r.returncode or not m:
+        return False, (r.stderr.strip() or r.stdout.strip() or "rc %d" % r.returncode)[-300:]
+    return True, m.group(1)
+
+
+def sacct_usage(cfg):
+    """칸 이름별 sacct 할당 GPU-시간(경과 × 받은 GPU 수)."""
+    start = cfg.get("sacct_start", "2026-12-01")
+    r = subprocess.run(["sacct", "-u", user(), "-X", "-n", "-P", "-S", start,
+                        "-o", "JobID,JobName,Elapsed,AllocTRES,State"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    use = {}
+    if r.returncode:
+        return None
+    for line in r.stdout.splitlines():
+        f = line.split("|")
+        if len(f) < 5 or not f[1].startswith("lane"):
+            continue
+        m = re.search(r"gres/gpu=(\d+)", f[3])
+        gpus = int(m.group(1)) if m else 0
+        use[f[1]] = use.get(f[1], 0.0) + hms_to_s(f[2]) * gpus / 3600.0
+    return use
+
+
+def sweep_orphans(cfg, live_ids):
+    """running인데 그 job이 더는 없는 run(노드 죽음, walltime SIGKILL)을 이어받기로 줄 앞에 되돌린다."""
+    n = 0
+    for proj, name, e, s in all_runs(cfg["root"]):
+        if s["status"] == "running" and str(s.get("job_id")) not in live_ids:
+            requeue(cfg["root"], proj, name, s, 0, "orphan(job %s 사라짐)" % s.get("job_id"), s.get("lane"))
+            n += 1
+    return n
+
+
+def plan_submissions(cfg, jobs):
+    """job이 없는 칸 중 낼 칸과 그 이유. 줄 길이를, 이미 떠 있는(대기 중) 칸 용량만큼 빼고 나눈다."""
+    root = cfg["root"]
+    demand = {p: len(tickets(root, p)) for p in cfg["projects"]}
+    by_name = {}
+    for j in jobs:
+        if j["state"] in LIVE:
+            by_name.setdefault(j["name"], []).append(j)
+    cap = slots_per_node(cfg)
+    idle = []
+    for lane in cfg["lanes"]:
+        js = by_name.get("lane%d" % lane["id"], [])
+        if any(j["state"] == "PENDING" for j in js):
+            for p in [lane["owner"]] + lane["lend_to"]:
+                if demand.get(p, 0) > 0:
+                    demand[p] = max(0, demand[p] - cap)
+                    break
+        if not js:
+            idle.append(lane)
+    room = cfg["max_jobs"] - sum(len(v) for v in by_name.values())
+    out = []
+    for lane in idle:
+        if len(out) >= room or os.path.exists(os.path.join(lane_dir(root, lane["id"]), "HOLD")):
+            continue
+        for p in [lane["owner"]] + lane["lend_to"]:
+            if demand.get(p, 0) > 0:
+                demand[p] = max(0, demand[p] - cap)
+                out.append((lane["id"], p))
+                break
+    return out
+
+
+def status(cfg, jobs=None, with_sacct=True):
+    root = cfg["root"]
+    if jobs is None:
+        try:
+            jobs = my_jobs()
+        except RuntimeError:
+            jobs = []
+    runs = all_runs(root)
+    lanes = []
+    for lane in cfg["lanes"]:
+        st = read_json(os.path.join(lane_dir(root, lane["id"]), "state.json"), {}) or {}
+        js = [j for j in jobs if j["name"] == "lane%d" % lane["id"]]
+        live = [j for j in js if j["state"] in LIVE]
+        slots = st.get("slots", {}) if any(j["state"] == "RUNNING" and j["id"] == str(st.get("job_id")) for j in live) else {}
+        tenants = sorted({r.split("/")[0] for rs in slots.values() for r in rs})
+        lanes.append({"id": lane["id"], "owner": lane["owner"], "lend_to": lane["lend_to"],
+                      "jobs": live, "segment": st.get("segment"), "slots": slots,
+                      "borrowers": [t for t in tenants if t != lane["owner"]],
+                      "hold": os.path.exists(os.path.join(lane_dir(root, lane["id"]), "HOLD")),
+                      "last": st.get("status")})
+    projects = {}
+    for p in cfg["projects"]:
+        mine = [s for q, _, _, s in runs if q == p]
+        cnt = {}
+        for s in mine:
+            cnt[s["status"]] = cnt.get(s["status"], 0) + 1
+        projects[p] = {"queue": len(tickets(root, p)), "counts": cnt,
+                       "gpu_hours": round(sum(s.get("gpu_hours", 0.0) for s in mine), 3)}
+    return {"now": round(time.time()), "lanes": lanes, "projects": projects,
+            "sacct_gpu_hours": sacct_usage(cfg) if with_sacct else None,
+            "runs": [{"project": p, "name": n, "status": s["status"], "lane": s.get("lane"), "gpu": s.get("gpu"),
+                      "attempts": s.get("attempts", 0), "segments": s.get("segments", 0),
+                      "gpu_hours": round(s.get("gpu_hours", 0.0), 3), "gpu_mem_gb": e["gpu_mem_gb"],
+                      "ram_gb": e["ram_gb"], "hours": e.get("hours"), "out": out_path(e)}
+                     for p, n, e, s in runs]}
+
+
+# ---------------------------------------------------------------- 회수
+
+def rules_for(cfg, proj, e):
+    """run 항목의 collect가 있으면 그것, 없으면 프로젝트 설정의 collect."""
+    return e.get("collect") or cfg["projects"][proj]["collect"]
+
+
+def collect_files(out, include):
+    """include 패턴을 out 기준 상대 경로 목록으로. 'latest:<glob>'은 가장 최근(mtime) 하나만."""
+    files = set()
+    for pat in include:
+        latest = pat.startswith("latest:")
+        hits = glob.glob(os.path.join(out, pat[7:] if latest else pat), recursive=True)
+        if latest and hits:
+            hits = [max(hits, key=os.path.getmtime)]
+        files.update(os.path.relpath(h, out) for h in hits)
+    return sorted(files)
+
+
+def collect_plan(cfg):
+    plan = []
+    for proj, name, e, s in all_runs(cfg["root"]):
+        for i, rule in enumerate(rules_for(cfg, proj, e)):
+            if rule.get("when", "always") == "done" and s["status"] != "done":
+                continue
+            files = collect_files(out_path(e), rule["include"])
+            if files:
+                plan.append({"project": proj, "run": name, "rule": i, "when": rule.get("when", "always"),
+                             "dest": rule["dest"].format(run=name, project=proj), "src": out_path(e),
+                             "files": files})
+    return plan
+
+
+def remote_cmd(cfg, args):
+    """jun에서 한강 쪽 lanectl을 부르는 ssh argv."""
+    return cfg["ssh"] + [" ".join(shlex.quote(a) for a in
+                                  [cfg["remote_python"], os.path.join(cfg["root"], "bin", "lanectl.py"), "--here"] + args)]

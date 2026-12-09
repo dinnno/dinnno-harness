@@ -1,0 +1,5 @@
+#!/bin/sh
+# 컨테이너에 git이 없다. 한강에 올리는 코드 사본은 .git이 없으므로 진짜 git이 내놓을 답("저장소 아님", 128)을 그대로 낸다.
+# haptic-play train.py가 `git rev-parse HEAD`를 check=False로 부르는데, 실행 파일이 없으면 FileNotFoundError로 죽는다.
+echo "fatal: not a git repository (hangang env shim: no git in container)" >&2
+exit 128

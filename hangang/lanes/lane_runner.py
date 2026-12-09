@@ -1,0 +1,343 @@
+"""칸(lane) job 한 구간을 돈다. lane.sbatch가 exec한다: python3 lane_runner.py <칸 id>
+
+GPU마다 슬롯을 두고, GPU 메모리·GPU당 run 수·노드 RAM이 허락하는 만큼 줄에서 run을 꺼내 띄운다(주인 줄 먼저,
+그다음 lend_to 순서). run은 자기 세션(프로세스 그룹)과 LANE_TOKEN 환경변수로 추적한다.
+
+run 끝 판정은 프로세스 종료가 아니라 산출물이다(Isaac Kit이 끝나고도 안 죽고 SIGTERM도 무시한다):
+  done_check 통과        → done_grace_s 뒤 프로세스 그룹 SIGKILL, done
+  fail_check 통과·max_hours 초과·done 없이 프로세스 종료 → SIGKILL, 실패. retries 남으면 이어받기로 줄 앞에
+  watch.cmd 종료 코드 == stop_exit → SIGKILL, watch_stop(끝), 슬롯은 다음 run으로
+구간 끝(Slurm USR1 또는 시작+시간−stop_margin_s 중 먼저):
+  on_stop=signal: stop_signal(기본 USR1) 보냄 → save_check 통과(없으면 프로세스 종료)까지 save_timeout_s 기다림
+                  → SIGKILL. 시간 안에 안 되면 그냥 SIGKILL(이어받기 명령이 마지막 ckpt로 잇는다)
+  on_stop=kill:   바로 SIGKILL(주기 ckpt로 잇는 프로젝트)
+  → 끝나지 않은 run은 이어받기로 줄 앞에 되돌리고, 할 일이 남았으면 자기 칸을 다시 낸다(afterany 의존).
+"""
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lanelib as L  # noqa: E402
+
+
+class Run(object):
+    def __init__(self, proj, name, entry, state, gpu):
+        self.proj, self.name, self.e, self.s, self.gpu = proj, name, entry, state, gpu
+        self.key = "%s/%s" % (proj, name)
+        self.popen = None
+        self.next_check = 0.0
+        self.next_watch = 0.0
+        self.done_at = None      # done_check가 처음 통과한 시각
+        self.stop_sent = None    # 구간 끝 신호를 보낸 시각
+        self.result = None       # 끝났으면 (상태, 이유)
+
+
+class Runner(object):
+    def __init__(self, cfg, lid):
+        self.cfg, self.lid, self.root = cfg, lid, cfg["root"]
+        self.lane = L.lane_cfg(cfg, lid)
+        self.job = os.environ.get("SLURM_JOB_ID", "local")
+        self.segment = int(os.environ.get("LANE_SEGMENT", "1"))
+        self.t0 = time.time()
+        span = int(os.environ.get("LANE_TIME_S") or L.hms_to_s(cfg["walltime"]))
+        self.deadline = self.t0 + span - cfg["stop_margin_s"]
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        self.gpus = cvd.split(",") if cvd else [str(i) for i in range(cfg["gpus_per_node"])]
+        self.runs = []
+        self.stop_reason = None
+        self.idle_since = None
+        self.requeued = 0
+
+    def log(self, msg):
+        print("[lane%d %s] %s" % (self.lid, time.strftime("%F %T"), msg), flush=True)
+
+    def ev(self, **kv):
+        L.event(self.root, self.lid, job=self.job, segment=self.segment, **kv)
+
+    # ------------------------------------------------------------ 시작
+
+    def startup(self):
+        try:
+            jobs = L.my_jobs()
+        except RuntimeError as ex:
+            self.log("squeue 실패, 중복·고아 확인 건너뜀: %s" % ex)
+            return True
+        dup = [j for j in jobs if j["name"] == "lane%d" % self.lid and j["state"] == "RUNNING" and j["id"] != self.job]
+        if dup:
+            self.log("같은 칸 job %s 이 이미 돈다 → 이 job은 바로 끝낸다" % dup[0]["id"])
+            self.ev(ev="duplicate_exit", other=dup[0]["id"])
+            return False
+        live = set(j["id"] for j in jobs if j["state"] in L.LIVE)
+        n = L.sweep_orphans(self.cfg, live)
+        if n:
+            self.log("고아 run %d개를 이어받기로 되돌림" % n)
+        return True
+
+    # ------------------------------------------------------------ 배치
+
+    def load_on(self, gpu):
+        rs = [r for r in self.runs if r.gpu == gpu]
+        return len(rs), sum(r.e["gpu_mem_gb"] for r in rs)
+
+    def place(self, e):
+        """들어갈 GPU(빈 것 먼저, 그다음 여유 메모리 큰 것). 없으면 None."""
+        if sum(r.e["ram_gb"] for r in self.runs) + e["ram_gb"] > self.cfg["node_ram_gb"]:
+            return None
+        best = None
+        for g in self.gpus:
+            n, mem = self.load_on(g)
+            if n >= self.cfg["max_runs_per_gpu"] or mem + e["gpu_mem_gb"] > self.cfg["gpu_mem_gb"]:
+                continue
+            key = (n, mem)
+            if best is None or key < best[0]:
+                best = (key, g)
+        return best and best[1]
+
+    def fill(self):
+        started = False
+        for proj in [self.lane["owner"]] + self.lane["lend_to"]:
+            for fname, name in L.tickets(self.root, proj):
+                e, s = L.load_run(self.root, proj, name)
+                if e is None or s is None:
+                    continue
+                g = self.place(e)
+                if g is None or not L.claim(self.root, proj, fname, "lane%d-%s" % (self.lid, self.job)):
+                    continue
+                self.launch(Run(proj, name, e, s, g))
+                started = True
+        return started
+
+    def env_for(self, r, launch):
+        env = dict(os.environ)
+        for k in list(env):
+            if k.startswith("SLURM_STEP") or k == "LANE_TOKEN":
+                env.pop(k)
+        env.update({k: str(v) for k, v in r.e.get("env", {}).items()})
+        env.update({
+            "CUDA_VISIBLE_DEVICES": r.gpu, "LANE_TOKEN": r.s["token"], "LANE_PROJECT": r.proj, "LANE_RUN": r.name,
+            "LANE_OUT": L.out_path(r.e), "LANE_LAUNCH": launch, "LANE_ATTEMPT": str(r.s["attempts"]),
+            "LANE_RUN_SEGMENT": str(r.s["segments"]), "LANE_FIRST_START": str(int(r.s["first_start"])),
+            "LANE_SEGMENT_END": str(int(self.deadline)), "LANE_ID": str(self.lid), "LANE_JOB_ID": self.job,
+        })
+        if r.stop_sent:
+            env["LANE_STOP_SENT_AT"] = str(int(r.stop_sent))
+        return env
+
+    def launch(self, r):
+        s = r.s
+        launch = "fresh" if s["launches"] == 0 else ("retry" if s.get("last_end") == "failed" else "resume")
+        cmd = r.e["cmd"] if launch == "fresh" else (r.e.get("resume_cmd") or r.e["cmd"])
+        if s.get("first_start") is None:
+            s["first_start"] = time.time()
+        s.update(status="running", lane=self.lid, job_id=self.job, gpu=r.gpu, segments=s["segments"] + 1,
+                 launches=s["launches"] + 1, started=round(time.time()),
+                 token="%d-%s-%s-%d-%s" % (self.lid, self.job, r.name, s["launches"] + 1, os.urandom(4).hex()))
+        rd = L.run_dir(self.root, r.proj, r.name)
+        logf = open(os.path.join(rd, "run.log"), "a")
+        logf.write("\n===== %s lane%d job %s gpu %s launch=%s =====\n" % (time.strftime("%F %T"), self.lid, self.job, r.gpu, launch))
+        logf.flush()
+        if not os.path.isdir(r.e["cwd"]):
+            os.makedirs(r.e["cwd"])
+        r.popen = subprocess.Popen(["bash", "-c", cmd], cwd=r.e["cwd"], env=self.env_for(r, launch),
+                                   stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        logf.close()
+        s["pgid"] = r.popen.pid
+        s.setdefault("history", []).append([round(time.time()), "launch", "%s lane%d job %s gpu %s" % (launch, self.lid, self.job, r.gpu)])
+        L.save_state(self.root, r.proj, r.name, s)
+        now = time.time()
+        r.next_check = now + self.cfg["check_every_s"]
+        if r.e.get("watch"):
+            r.next_watch = now + r.e["watch"]["every_min"] * 60
+        self.runs.append(r)
+        self.ev(ev="launch", run=r.key, gpu=r.gpu, launch=launch, cmd=cmd, gpu_mem_gb=r.e["gpu_mem_gb"],
+                ram_gb=r.e["ram_gb"], owner=self.lane["owner"])
+        self.log("시작 %s gpu %s (%s)" % (r.key, r.gpu, launch))
+
+    # ------------------------------------------------------------ 감시
+
+    def check(self, r, what):
+        cmd = r.e.get(what)
+        if not cmd:
+            return False
+        return L.sh(cmd, cwd=r.e["cwd"], env=self.check_env(r, "check"), timeout=self.cfg["check_timeout_s"]) == 0
+
+    def check_env(self, r, launch):
+        env = self.env_for(r, launch)
+        env.pop("LANE_TOKEN")   # 검사 명령은 run의 일부로 세지 않는다
+        return env
+
+    def finish(self, r, status, why):
+        L.kill_run(r.s["pgid"], r.s["token"])
+        r.result = (status, why)
+
+    def step_run(self, r, now, alive):
+        e = r.e
+        if os.path.exists(os.path.join(L.run_dir(self.root, r.proj, r.name), "CANCEL")):
+            return self.finish(r, "cancelled", "lanectl rm")
+        if r.done_at is not None:   # 산출물로 끝남, 잠깐 스스로 끝날 기회를 준 뒤 정리
+            if not alive or now - r.done_at >= self.cfg["done_grace_s"]:
+                self.finish(r, "done", "done_check" + ("" if not alive else ", 그룹 SIGKILL"))
+            return
+        if r.stop_sent is not None:
+            return self.step_stopping(r, now, alive)
+        due = now >= r.next_check
+        if not alive:
+            # 프로세스가 스스로 끝났다. done_check가 없으면 종료 코드 0이 끝.
+            rc = r.popen.poll()
+            ok = self.check(r, "done_check") if e.get("done_check") else rc == 0
+            return self.finish(r, "done", "프로세스 종료 + 완료") if ok else self.finish(r, "failed", "done 없이 종료(rc %s)" % rc)
+        if due:
+            r.next_check = now + self.cfg["check_every_s"]
+            if self.check(r, "done_check"):
+                r.done_at = now
+                self.ev(ev="done_seen", run=r.key)
+                return
+            if self.check(r, "fail_check"):
+                return self.finish(r, "failed", "fail_check")
+            mh = e.get("max_hours")
+            if mh and r.s["run_seconds"] + now - r.s["started"] > mh * 3600:
+                return self.finish(r, "timeout", "max_hours %s 초과" % mh)
+        w = e.get("watch")
+        if w and now >= r.next_watch:
+            r.next_watch = now + w["every_min"] * 60
+            rc = L.sh(w["cmd"], cwd=e["cwd"], env=self.check_env(r, "watch"), timeout=self.cfg["check_timeout_s"])
+            self.ev(ev="watch", run=r.key, rc=rc)
+            if rc == w["stop_exit"]:
+                return self.finish(r, "watch_stop", "watch 종료 코드 %d" % rc)
+
+    def begin_stop(self, r, now):
+        r.stop_sent = now
+        if r.e["on_stop"] == "kill" or self.stop_reason == "SIGTERM":
+            self.ev(ev="stop_kill", run=r.key)
+            return self.finish(r, "stopped", "구간 끝, 바로 SIGKILL(주기 ckpt로 이어받기)")
+        L.signal_run(r.s["pgid"], r.s["token"], getattr(signal, "SIG" + r.e["stop_signal"]))
+        self.ev(ev="stop_signal", run=r.key, sig=r.e["stop_signal"])
+        r.next_check = now + min(self.cfg["check_every_s"], 10)
+
+    def step_stopping(self, r, now, alive):
+        e = r.e
+        if now >= r.next_check:
+            r.next_check = now + min(self.cfg["check_every_s"], 10)
+            if self.check(r, "done_check"):
+                return self.finish(r, "done", "구간 끝 직전 완료")
+            if e.get("save_check") and self.check(r, "save_check"):
+                return self.finish(r, "stopped", "저장 확인(save_check) 후 SIGKILL")
+        if not alive and not e.get("save_check"):
+            return self.finish(r, "stopped", "신호 받고 스스로 끝남")
+        if now - r.stop_sent >= self.cfg["save_timeout_s"]:
+            self.ev(ev="save_timeout", run=r.key)
+            return self.finish(r, "stopped", "저장 확인 %ds 안 됨 → SIGKILL, 마지막 ckpt로 이어받기" % self.cfg["save_timeout_s"])
+
+    def settle(self, r):
+        """끝난 run의 상태를 쓰고 줄로 되돌릴지 정한다."""
+        status, why = r.result
+        s = r.s
+        s["run_seconds"] = s["run_seconds"] + time.time() - s["started"]
+        s.setdefault("history", []).append([round(time.time()), status, why])
+        self.ev(ev="end", run=r.key, status=status, why=why, gpu=r.gpu)
+        self.log("끝 %s: %s (%s)" % (r.key, status, why))
+        if status == "stopped":
+            s["last_end"] = "stopped"
+            L.requeue(self.root, r.proj, r.name, s, 0, why)
+            self.requeued += 1
+        elif status in ("failed", "timeout"):
+            s["attempts"] = s["attempts"] + 1
+            s["last_end"] = "failed"
+            if status == "failed" and s["attempts"] <= r.e["retries"]:
+                L.requeue(self.root, r.proj, r.name, s, 0, "재시도 %d/%d: %s" % (s["attempts"], r.e["retries"], why))
+                self.requeued += 1
+            else:
+                s.update(status="failed", job_id=None, lane=None)
+                L.save_state(self.root, r.proj, r.name, s)
+        else:
+            s.update(status=status, job_id=None, lane=None, ended=round(time.time()))
+            L.save_state(self.root, r.proj, r.name, s)
+        self.runs.remove(r)
+
+    # ------------------------------------------------------------ 본 루프
+
+    def on_signal(self, signum, _frame):
+        if self.stop_reason is None:
+            self.stop_reason = "USR1" if signum == signal.SIGUSR1 else "SIGTERM"
+
+    def write_lane(self, status):
+        slots = {}
+        for r in self.runs:
+            slots.setdefault(r.gpu, []).append(r.key)
+        L.write_json(os.path.join(L.lane_dir(self.root, self.lid), "state.json"),
+                     {"lane": self.lid, "owner": self.lane["owner"], "job_id": self.job, "segment": self.segment,
+                      "started": round(self.t0), "deadline": round(self.deadline), "status": status,
+                      "slots": slots, "gpus": self.gpus, "updated": round(time.time())})
+
+    def has_work(self):
+        return any(L.tickets(self.root, p) for p in [self.lane["owner"]] + self.lane["lend_to"])
+
+    def run(self):
+        signal.signal(signal.SIGUSR1, self.on_signal)
+        signal.signal(signal.SIGTERM, self.on_signal)
+        if not self.startup():
+            return 0
+        self.ev(ev="segment_start", gpus=self.gpus, deadline=round(self.deadline))
+        self.log("구간 %d 시작, GPU %s, 저장 시작 %s" % (self.segment, ",".join(self.gpus), time.strftime("%F %T", time.localtime(self.deadline))))
+        last = time.time()
+        while True:
+            now = time.time()
+            dt, last = now - last, now
+            if self.stop_reason is None and now >= self.deadline:
+                self.stop_reason = "deadline"
+            procs = L.scan_procs()
+            for g in self.gpus:   # GPU 시간: 한 GPU를 나눠 쓰면 run 수로 나눈다
+                rs = [r for r in self.runs if r.gpu == g]
+                for r in rs:
+                    r.s["gpu_hours"] = r.s.get("gpu_hours", 0.0) + dt / len(rs) / 3600.0
+            for r in list(self.runs):
+                r.popen.poll()
+                r.s.setdefault("run_seconds", 0.0)
+                alive = bool(L.members(procs, r.s["pgid"], r.s["token"]))
+                if self.stop_reason and r.stop_sent is None and r.done_at is None:
+                    self.begin_stop(r, now)
+                if r.result is None:
+                    self.step_run(r, now, alive)
+                if r.result is not None:
+                    self.settle(r)
+                else:
+                    L.save_state(self.root, r.proj, r.name, r.s)
+            if self.stop_reason is None:
+                self.fill()
+                if self.runs:
+                    self.idle_since = None
+                elif self.idle_since is None:
+                    self.idle_since = now
+                elif now - self.idle_since >= self.cfg["idle_exit_s"]:
+                    self.stop_reason = "idle"
+            self.write_lane("stopping" if self.stop_reason else "running")
+            if self.stop_reason and not self.runs:
+                break
+            time.sleep(self.cfg["tick_s"])
+        return self.end()
+
+    def end(self):
+        again = self.stop_reason != "SIGTERM" and (self.requeued > 0 or self.has_work())
+        msg = "할 일 없음"
+        if again:
+            ok, msg = L.submit_lane(self.cfg, self.lid, self.segment + 1, dependency=self.job)
+            self.ev(ev="resubmit", ok=ok, msg=msg)
+            self.log("재제출 %s: %s%s" % ("성공" if ok else "실패", msg, "" if ok else " → jun keeper가 다음 확인 때 낸다"))
+        self.write_lane("ended:%s" % self.stop_reason)
+        self.ev(ev="segment_end", why=self.stop_reason, resubmit=msg)
+        return 0
+
+
+def main():
+    lid = int(sys.argv[1])
+    root = os.environ.get("LANES_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cfg = L.load_config(os.path.join(root, "config.json"))
+    cfg["root"] = root
+    sys.exit(Runner(cfg, lid).run())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,60 @@
+# 한강 차선(lanes)
+
+2026-12-14~31 한강을 세 프로젝트가 한 계정으로 나눠 쓰는 도구. 칸(동시 job) 5개를 AnyDexRetarget 3 : haptic-play 1 : WrenchPlay 1로 나눈다. 칸 하나가 job 하나이고, job은 24h마다 스스로 다시 제출된다. job 안에서는 GPU마다 run을 줄 세워 돌린다. 프로젝트는 `sbatch`를 하지 않고 자기 줄에 run 항목만 넣는다.
+
+| 파일 | 역할 |
+|---|---|
+| `lanectl.py` | CLI. jun에서 부르면 ssh(ControlMaster)로 한강 쪽 사본에 넘긴다 |
+| `lane_runner.py` | 칸 job 한 구간: 슬롯 채우기, 산출물로 끝 판정, 구간 끝 저장·재제출 |
+| `lanelib.py` | 공용: 설정, 줄·상태 파일, 프로세스 추적, Slurm 호출, 회수 목록 |
+| `lane.sbatch` | 얇은 배치 스크립트(`exec python3 lane_runner.py`) |
+| `config.example.json` | 설정 틀. `lanectl init`이 `~/.dinnno/hangang/lanes/config.json`으로 복사 |
+| `tests/` | 가짜 Slurm·ssh로 하는 모의 운영: `python3 -m unittest discover -s hangang/lanes/tests -v` |
+
+## 팀장용 사용법
+
+run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -f run.json` (jun에서 실행. 같은 이름은 다시 쓸 수 없다).
+
+```json
+{
+  "name": "xhand_s0",
+  "cwd": "/scratch/<ID>/AnyDexRetarget",
+  "cmd": "bash scripts/hg_train.sh configs/v44_xhand_sdf_200_rb30gpu_s0.yaml",
+  "resume_cmd": "bash scripts/hg_resume.sh configs/v44_xhand_sdf_200_rb30gpu_s0.yaml",
+  "out": "runs/v44_xhand_s0",
+  "gpu_mem_gb": 70, "ram_gb": 12, "hours": 11, "max_hours": 30,
+  "done_check": "compgen -G 'runs/v44_xhand_s0*/final' > /dev/null",
+  "save_check": "find runs -maxdepth 2 -path 'runs/v44_xhand_s0*/stop*' -newermt @$LANE_STOP_SENT_AT | grep -q .",
+  "on_stop": "signal",
+  "watch": {"cmd": "python scripts/hg_early_stop.py runs/v44_xhand_s0", "every_min": 30, "stop_exit": 10},
+  "retries": 1,
+  "collect": [{"dest": "jun:/home/jun/.../runs/hangang/{run}/", "include": ["**/train.log", "latest:**/step*"], "when": "always"}]
+}
+```
+
+| 키 | 필수 | 뜻 |
+|---|---|---|
+| `name`, `cmd` | ✔ | 이름(영숫자·`._-`), 처음 띄울 셸 명령. `cwd`에서 `bash -c`로 돈다. 기본 `cwd`는 `{hg}/<프로젝트>` |
+| `gpu_mem_gb`, `ram_gb` | ✔ | probe 최대치. 칸은 GPU 메모리·GPU당 run 수·노드 RAM 안에서만 run을 같이 둔다 |
+| `resume_cmd` | | 두 번째부터 띄울 명령(구간 이어받기·실패 재시도). 없으면 `cmd`를 그대로 다시 낸다(haptic-play처럼 같은 명령·같은 output_dir로 잇는 프로젝트). 도구는 config를 건드리지 않는다 |
+| `done_check` | | 종료 코드 0이면 끝. **프로세스가 안 죽어도**(Isaac Kit 멈춤) 이것만 통과하면 그룹에 SIGKILL하고 끝낸다. 없으면 프로세스 종료 코드 0이 끝 |
+| `fail_check` | | 0이면 실패로 보고 끈다. `max_hours`(구간 합산 실행 시간) 넘어도 실패. done 없이 프로세스가 끝나도 실패 |
+| `retries` | | 실패 뒤 다시 띄울 횟수(기본 1, `resume_cmd`로) |
+| `on_stop` | | 구간 끝(24h−20분): `signal`(기본, `stop_signal` 기본 USR1을 보내고 `save_check` 통과 또는 프로세스 종료까지 최대 10분 기다린 뒤 SIGKILL) 또는 `kill`(바로 SIGKILL, 주기 ckpt로 잇는 프로젝트) |
+| `save_check` | | 저장 끝 확인. 시간 안에 안 되면 SIGKILL하고 다음 구간에서 `resume_cmd`가 마지막 ckpt로 잇는다 |
+| `watch` | | `every_min`분마다 `cmd`, 종료 코드가 `stop_exit`(기본 10)이면 그 run을 끄고(`watch_stop`, 끝) 슬롯에 다음 run |
+| `collect` | | 이 run만의 회수 규칙(없으면 설정의 프로젝트 규칙). `include`는 out 기준 glob, `latest:<glob>`은 가장 최근 것 하나만. `when: done`은 끝난 run에서 한 번만 |
+| `out`, `hours`, `env`, `note` | | 출력 경로(cwd 기준, 회수 기준점), 예상 시간(표시용), 추가 환경변수, 메모 |
+
+명령이 받는 환경변수: `CUDA_VISIBLE_DEVICES`(그 run의 GPU 하나), `LANE_OUT`, `LANE_RUN`, `LANE_PROJECT`, `LANE_LAUNCH`(fresh/resume/retry), `LANE_ATTEMPT`, `LANE_RUN_SEGMENT`, `LANE_FIRST_START`(이 run이 처음 시작한 epoch, 구간이 바뀌어도 그대로 — 체인 전체 종료 시각을 스스로 재는 프로젝트용), `LANE_SEGMENT_END`(이번 구간 저장 신호 시각), 검사 명령에는 `LANE_STOP_SENT_AT`.
+
+자기 체인 종료 시각(예: 첫 시작 + max_wall_seconds)에 스스로 끝내는 프로젝트는, 그렇게 끝난 상태도 `done_check`가 통과하게 적는다. 아니면 "done 없이 종료"로 실패 처리되어 재시도된다.
+
+그 밖: `lanectl status`(칸별 주인·빌린 프로젝트·슬롯별 run·줄 길이·GPU-시간), `lanectl rm P NAME`(대기면 빼고, 돌고 있으면 끔), `lanectl retry P NAME`, `lanectl collect [--project P] [--dry-run]`.
+
+## 운영(wrapper)
+
+- 칸 소유와 빌려주기는 설정의 `lanes`(`owner`, `lend_to`). 슬롯이 빌 때마다 주인 줄을 먼저 보고, 비었을 때만 `lend_to` 순서로 빌려준다. 빌린 run은 구간 끝에 자기 프로젝트 줄 앞으로 돌아가므로, 주인 run이 들어오면 늦어도 다음 구간 경계에서 칸이 주인에게 돌아간다.
+- jun에서 `lanectl keep`을 하나 띄워 둔다(코드·설정 올리기, 2분마다 tick, 매일 `collect_hour`시에 회수). 칸은 스스로 재제출하므로 ssh 소켓이 끊겨도 돈다. 재제출이 한도에 막히거나 job이 죽으면 keeper가 다음 tick에 다시 낸다.
+- 설정을 바꾸면 다음 원격 명령 때 한강 사본도 바뀐다(도는 job은 다음 구간부터).
+- `lanectl hold N` / `release N`: 칸 재제출을 막는다/푼다.

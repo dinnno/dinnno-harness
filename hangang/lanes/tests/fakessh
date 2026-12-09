@@ -1,0 +1,9 @@
+#!/bin/bash
+# 가짜 ssh: 호스트 이름을 버리고 이 머신에서 bash로 실행한다. $FAKESSH_DOWN 파일이 있으면 소켓 끊김(255)을 흉내 낸다.
+if [ -n "$FAKESSH_DOWN" ] && [ -e "$FAKESSH_DOWN" ]; then
+    echo "Control socket connect(/home/jun/.ssh/cm-hangang): Connection refused; Permission denied (keyboard-interactive)." >&2
+    exit 255
+fi
+while [[ "$1" == -* ]]; do [[ "$1" == -o ]] && shift; shift; done
+shift   # host
+exec bash -c "$*"

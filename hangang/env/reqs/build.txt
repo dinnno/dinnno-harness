@@ -1,0 +1,4 @@
+hatchling==1.33.0
+editables==0.5
+setuptools==80.9.0
+wheel==0.45.1
