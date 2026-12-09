@@ -23,7 +23,7 @@ ANYDEX_DROP = {"rsl-rl-lib", "tensordict"}
 ANYDEX_EXTRA = ["rsl-rl-lib==5.5.1", "tensordict==0.13.0", "pyvers==0.2.2",
                 "coacd==1.0.10", "cuacd==0.1.0", "smplx==0.1.28"]
 HAPTIC_EDITABLE = {"play2perfect", "rl-games"}
-X86_ONLY = {"cuacd"}
+X86_ONLY = {"cuacd", "embreex"}  # embreex: aarch64 휠 없음, haptic-play 학습 경로가 import하지 않음(팀장 확인 12-09)
 
 
 def norm(name: str) -> str:
