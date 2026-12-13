@@ -83,7 +83,10 @@ smoke_haptic_play() {
     for h in ${HP_HANDS:-kh ks}; do
         mkdir -p "$out/$h"
         rm -rf "$out/$h/run"   # 이미 있으면 이어 학습으로 들어간다(BOARD §4 haptic-play ⑦)
-        sed -E "s#^output_dir:.*#output_dir: $out/$h/run#" "$code/configs/v11/hangang_smoke_$h.yaml" > "$out/$h/smoke_$h.yaml"
+        # 손 config는 한강용(*_hg.yaml: urdf·usd가 run 루트 상대 경로) 사본으로 바꾼다(haptic-play 요청 12-11, 커밋 28ed250부터 있음)
+        sed -E -e "s#^output_dir:.*#output_dir: $out/$h/run#" \
+            -e 's#^hand_config: configs/hands/(kistar_hand_v6real|kistar_son_v6)\.yaml#hand_config: configs/hands/\1_hg.yaml#' \
+            "$code/configs/v11/hangang_smoke_$h.yaml" > "$out/$h/smoke_$h.yaml"
         ( cd "$code" && PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True APPTAINERENV_HP_RUN_ROOT="$HP_RUN_ROOT" \
           APPTAINERENV_PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
           watch_run "$out/$h" "${SMOKE_TIMEOUT:-2400}" \

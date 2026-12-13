@@ -244,7 +244,8 @@ def check_entry(cfg, proj, e):
         raise SystemExit("이름은 영숫자·._- 만: %r" % e["name"])
     if e["gpu_mem_gb"] > cfg["gpu_mem_gb"]:
         raise SystemExit("GPU 메모리 %sG > 카드 %sG" % (e["gpu_mem_gb"], cfg["gpu_mem_gb"]))
-    if e["ram_gb"] > cfg["node_ram_gb"]:
+    # node_ram_gb는 계정이 나온 날 채운다. 그 전(null)에는 이 비교만 건너뛴다(제출은 lanectl check가 null로 막는다).
+    if cfg["node_ram_gb"] is not None and e["ram_gb"] > cfg["node_ram_gb"]:
         raise SystemExit("호스트 RAM %sG > 노드 %sG" % (e["ram_gb"], cfg["node_ram_gb"]))
     e.setdefault("cwd", cfg["projects"][proj]["dir"])
     e.setdefault("out", ".")

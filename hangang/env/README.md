@@ -29,8 +29,11 @@ bash $SHARED/env/first_hour.sh login                        # 로그인 노드
 SIF=$SHARED/sif/isaac-sim_5.1.0_arm64.sif WHEELS=$SHARED/wheels/aarch64 \
   CODE=$HG/AnyDexRetarget/code bash $SHARED/env/build_venv.sh anydex $HG/AnyDexRetarget/venv
 SIF=... WHEELS=... CODE=$HG/haptic-play/play2perfect bash $SHARED/env/build_venv.sh haptic-play $HG/haptic-play/venv
-# 2) GPU 노드 점검(natStr, --comment 필수, -c/--mem 금지는 스크립트가 지킨다)
-cd $HG && CODE_ANYDEX=$HG/AnyDexRetarget/code CODE_HAPTIC_PLAY=$HG/haptic-play/code HP_RUN_ROOT=$HG/haptic-play/run \
+# 2) GPU 노드 점검(natStr, --comment 필수, -c/--mem 금지는 스크립트가 지킨다). 먼저 AnyDex만:
+cd $HG && PROJECTS=anydex CODE_ANYDEX=$HG/AnyDexRetarget/code bash $SHARED/env/first_hour.sh submit
+# 3) haptic-play smoke는 haptic-play 런북 4단계(작업 폴더 = 코드 사본 + runs/v3·v4·v9·v10·assets_v2 링크)가 끝난 뒤.
+#    smoke config의 손 config는 smokes.sh가 *_hg.yaml(run 루트 상대 경로)로 바꾼다. <C> = haptic-play freeze 커밋
+cd $HG && PROJECTS=haptic-play CODE_HAPTIC_PLAY=$HG/haptic-play/code/<C> HP_RUN_ROOT=$HG/haptic-play/w/kh_hg_rehearsal \
   bash $SHARED/env/first_hour.sh submit
 ```
 
