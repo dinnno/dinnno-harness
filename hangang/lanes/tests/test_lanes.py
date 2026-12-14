@@ -84,6 +84,40 @@ class TestFlakyIO(unittest.TestCase):
             os.chmod(os.path.join(self.tmp, "logs"), 0o700)
 
 
+class TestStrandedQueued(unittest.TestCase):
+    """queued인데 표가 없는 run을 tick의 고아 정리가 한 번만 되돌린다. 표가 있거나 선점 예약 중이거나 CANCEL이면 두지 않는다."""
+    def setUp(self):
+        sys.path.insert(0, LANES)
+        import lanelib
+        self.L = lanelib
+        self.root = tempfile.mkdtemp(prefix="lanes-strand-")
+        self.cfg = {"root": self.root}
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def run_(self, name, age):
+        d = self.L.run_dir(self.root, "P", name)
+        self.L.write_json(os.path.join(d, "entry.json"), {"name": name})
+        self.L.write_json(os.path.join(d, "state.json"), {"status": "queued", "updated": time.time() - age})
+
+    def test_requeue_only_stranded(self):
+        old = self.L.STRANDED_S + 60
+        self.run_("lost", old)
+        self.run_("fresh", 10)
+        self.run_("ticketed", old)
+        self.L.enqueue(self.root, "P", "ticketed", 1)
+        self.run_("reserved", old)
+        rd = os.path.join(self.root, "queue", ".reclaim", "j", "1", "0", "P")
+        os.makedirs(rd)
+        open(os.path.join(rd, "1-%020.6f-reserved" % time.time()), "w").close()
+        self.run_("cancelled", old)
+        open(os.path.join(self.L.run_dir(self.root, "P", "cancelled"), "CANCEL"), "w").close()
+        self.assertEqual(self.L.sweep_orphans(self.cfg, set()), 1)
+        self.assertEqual(sorted(n for _, n in self.L.tickets(self.root, "P")), ["lost", "ticketed"])
+        self.assertEqual(self.L.sweep_orphans(self.cfg, set()), 0, "되돌린 뒤 updated가 새로워져 두 번 넣지 않는다")
+
+
 class Sim(unittest.TestCase):
     gpus = 2
     per_gpu = 1

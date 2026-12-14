@@ -228,8 +228,11 @@ def enqueue(root, proj, name, prio):
     if not os.path.isdir(d):
         os.makedirs(d)
     tmp = os.path.join(d, ".tmp-%s-%d" % (name, os.getpid()))
-    open(tmp, "w").close()
-    os.replace(tmp, os.path.join(d, "%d-%020.6f-%s" % (prio, time.time(), name)))
+
+    def once():
+        open(tmp, "w").close()
+        os.replace(tmp, os.path.join(d, "%d-%020.6f-%s" % (prio, time.time(), name)))
+    retry_io(once)
 
 
 def tickets(root, proj):
@@ -521,13 +524,32 @@ def sacct_usage(cfg):
     return use
 
 
+STRANDED_S = 1800   # queued인데 표가 이만큼 오래 없으면 표 쓰기가 끊긴 것으로 본다
+
+
+def ticket_names(root, proj):
+    """줄에 있거나 선점 예약(.reclaim)으로 잠시 옮겨진 표의 run 이름."""
+    names = set(n for _, n in tickets(root, proj))
+    for p in glob.glob(os.path.join(root, "queue", ".reclaim", "*", "*", "*", proj, "*")):
+        names.add(os.path.basename(p).split("-", 2)[-1])
+    return names
+
+
 def sweep_orphans(cfg, live_ids):
-    """running인데 그 job이 더는 없는 run(노드 죽음, walltime SIGKILL)을 이어받기로 줄 앞에 되돌린다."""
-    n = 0
-    for proj, name, e, s in all_runs(cfg["root"]):
+    """running인데 그 job이 더는 없는 run(노드 죽음, walltime SIGKILL)을 이어받기로 줄 앞에 되돌린다.
+    queued인데 표가 없는 run(12-14 /appsdata 정지로 add·retry의 표 rename이 끊김)도 STRANDED_S 뒤 되돌린다."""
+    root, n, names = cfg["root"], 0, {}
+    for proj, name, e, s in all_runs(root):
         if s["status"] == "running" and str(s.get("job_id")) not in live_ids:
-            requeue(cfg["root"], proj, name, s, 0, "orphan(job %s 사라짐)" % s.get("job_id"), s.get("lane"))
+            requeue(root, proj, name, s, 0, "orphan(job %s 사라짐)" % s.get("job_id"), s.get("lane"))
             n += 1
+        elif (s["status"] == "queued" and time.time() - s.get("updated", 0) > STRANDED_S and
+              not os.path.exists(os.path.join(run_dir(root, proj, name), "CANCEL"))):
+            if proj not in names:
+                names[proj] = ticket_names(root, proj)
+            if name not in names[proj]:
+                requeue(root, proj, name, s, 0, "표 없는 queued 복구")
+                n += 1
     return n
 
 
