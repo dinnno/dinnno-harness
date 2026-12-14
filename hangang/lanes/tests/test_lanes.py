@@ -118,6 +118,52 @@ class TestStrandedQueued(unittest.TestCase):
         self.assertEqual(self.L.sweep_orphans(self.cfg, set()), 0, "되돌린 뒤 updated가 새로워져 두 번 넣지 않는다")
 
 
+class TestCrossLaneDefer(unittest.TestCase):
+    """쌓기 전에 이 run을 받을 수 있는 다른 칸의 살아 있는 runner에 빈 GPU가 있으면 양보한다(12-14 칸20)."""
+    def setUp(self):
+        sys.path.insert(0, LANES)
+        import lanelib, lane_runner
+        self.L, self.R = lanelib, lane_runner
+        self.root = tempfile.mkdtemp(prefix="lanes-defer-")
+        self.cfg = {"root": self.root, "tick_s": 30, "walltime": "1:00:00", "stop_margin_s": 60, "gpus_per_node": 1,
+                    "max_runs_per_gpu": 3,
+                    "lanes": [{"id": 1, "owner": "P", "lend_to": []}, {"id": 2, "owner": "Q", "lend_to": ["P"]},
+                              {"id": 3, "owner": "Q", "lend_to": []}]}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM", "LANE"))}
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+        self.saved_env = dict(os.environ)
+        os.environ.clear(); os.environ.update(env)
+        self.r = lane_runner.Runner(self.cfg, 1)
+        self.r.t0 -= 3600
+        self.r.runs = [type("Run", (), {"gpu": "0"})()]
+
+    def tearDown(self):
+        os.environ.clear(); os.environ.update(self.saved_env)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def state(self, lid, slots, age=0, status="running"):
+        self.L.write_json(os.path.join(self.L.lane_dir(self.root, lid), "state.json"),
+                          {"status": status, "gpus": ["0"], "slots": slots, "job_id": "9", "updated": time.time() - age})
+
+    def defer(self, s=None):
+        self.r.loads = None
+        self.r.deferred = {}
+        return self.r.defer_to_sibling("t", "0", "P", s or {})
+
+    def test_defer_only_to_lane_that_takes_proj(self):
+        self.state(3, {})                       # P를 안 받는 칸의 빈 GPU는 무시
+        self.assertFalse(self.defer())
+        self.state(2, {"0": ["Q/a"]})           # P를 받지만 이미 1개(같은 수)면 양보 안 함
+        self.assertFalse(self.defer())
+        self.state(2, {})                       # P를 받는 칸에 빈 GPU → 양보
+        self.assertTrue(self.defer())
+        self.assertFalse(self.defer({"avoid_lanes": [2]}), "선점당해 피하는 칸에는 양보하지 않는다")
+        self.state(2, {}, age=600)              # 상태가 오래됐으면 죽은 것으로 보고 양보 안 함
+        self.assertFalse(self.defer())
+        self.state(2, {}, status="ended:idle")
+        self.assertFalse(self.defer())
+
+
 class Sim(unittest.TestCase):
     gpus = 2
     per_gpu = 1
@@ -532,6 +578,25 @@ class TestMultiNodeSpread(Sim):
             per_node[e["node"]] = per_node.get(e["node"], 0) + 1
         self.assertEqual(sorted(per_node.values()), [2, 2], per_node)
         self.check_packing()
+
+
+class TestMultiNodeIdle(Sim):
+    """멀티노드 job에서 한 노드가 바쁜 동안 다른 노드가 idle로 먼저 끝나지 않고, 다 비면 같이 끝난다(12-14 칸20)."""
+    gpus = 1
+
+    def configure(self):
+        self.cfg["lanes"] = [{"id": 1, "owner": "AnyDexRetarget", "nodes_per_job": 2}]
+        self.cfg.update(walltime="0:01:00", idle_exit_s=1)
+
+    def test_idle_node_waits_for_sibling(self):
+        self.add("AnyDexRetarget", "long", 25, "--step-s 0.3", ram_gb=5)
+        self.assertTrue(self.tick())
+        self.wait(lambda: any(e["ev"] == "end" and e["run"] == "AnyDexRetarget/long" for e in self.events()), 40, keeper=False)
+        busy_until = next(e["t"] for e in self.events() if e["ev"] == "end" and e["run"] == "AnyDexRetarget/long")
+        self.wait(lambda: len([e for e in self.events() if e["ev"] == "segment_end"]) == 2, 20, keeper=False)
+        ends = [e for e in self.events() if e["ev"] == "segment_end"]
+        self.assertTrue(all(e["t"] >= busy_until for e in ends), "바쁜 노드가 있는 동안 끝난 노드가 있다: %s" % ends)
+        self.assertEqual({e["why"] for e in ends}, {"idle"})
 
 
 class TestReclaimMulti(Sim):

@@ -15,6 +15,7 @@ run 끝 판정은 프로세스 종료가 아니라 산출물이다(Isaac Kit이 
   on_stop=kill:   바로 SIGKILL(주기 ckpt로 잇는 프로젝트)
   → 끝나지 않은 run은 이어받기로 줄 앞에 되돌리고, 할 일이 남았으면 자기 칸을 다시 낸다(afterany 의존).
 """
+import glob
 import os
 import itertools
 import signal
@@ -61,7 +62,8 @@ class Runner(object):
         self.idle_since = None
         self.requeued = 0
         self.reclaiming = None
-        self.deferred = {}   # 표 파일 → 옆 노드에 처음 양보한 시각
+        self.deferred = {}   # 표 파일 → 다른 runner에 처음 양보한 시각
+        self.loads = None
 
     def log(self, msg):
         print("[lane%d %s] %s" % (self.lid, time.strftime("%F %T"), msg), flush=True)
@@ -118,6 +120,9 @@ class Runner(object):
 
     def fill(self, projects=None):
         started = False
+        self.loads = None
+        if self.idle_flagged():   # rank 0이 job을 idle로 끝내기로 했으면 새 run을 받지 않는다
+            return False
         for proj in (projects if projects is not None else [self.lane["owner"]] + self.lane["lend_to"]):
             for fname, name in L.tickets(self.root, proj):
                 e, s = L.load_run(self.root, proj, name)
@@ -126,7 +131,7 @@ class Runner(object):
                 if proj != self.lane["owner"] and self.lid in s.get("avoid_lanes", []):
                     continue
                 g = self.place(e)
-                if g is not None and self.defer_to_sibling(fname, g):
+                if g is not None and self.defer_to_sibling(fname, g, proj, s):
                     continue
                 who = "lane%d-%s" % (self.lid, self.job)
                 if self.nodes > 1:
@@ -138,32 +143,47 @@ class Runner(object):
                 started = True
         return started
 
-    def sibling_min_load(self):
-        """같은 job 다른 노드의 GPU 중 가장 적게 실린 GPU의 run 수. 구간 시작 직후 상태를 아직 안 쓴 노드는 0으로 본다."""
-        ld = L.lane_dir(self.root, self.lid)
+    def other_loads(self):
+        """[(칸 id, 칸 주인, 빌려주는 프로젝트, 가장 적게 실린 GPU의 run 수)] — 같은 job의 다른 노드와 다른 칸의
+        살아 있는 runner. 같은 job 노드가 구간 시작 직후 아직 상태를 안 썼으면 0으로 본다. fill 한 번에 한 번만 읽는다."""
+        if self.loads is not None:
+            return self.loads
         fresh = max(30, 3 * self.cfg["tick_s"])
-        low = None
-        for rank in range(self.nodes):
-            if rank == self.rank:
-                continue
-            st = L.read_json(os.path.join(ld, "state-node%d.json" % rank), {}) or {}
-            if str(st.get("job_id")) == self.job and st.get("status") == "running" and time.time() - st.get("updated", 0) < fresh:
-                n = min(len(st.get("slots", {}).get(g, [])) for g in st.get("gpus") or ["0"])
-            elif time.time() - self.t0 < fresh:
-                n = 0
+        now = time.time()
+        out = []
+        for lane in self.cfg["lanes"]:
+            lid = lane["id"]
+            ld = L.lane_dir(self.root, lid)
+            if lid == self.lid:
+                paths = [os.path.join(ld, "state-node%d.json" % r) for r in range(self.nodes) if r != self.rank] if self.nodes > 1 else []
             else:
-                continue
-            low = n if low is None else min(low, n)
-        return low
+                paths = [os.path.join(ld, "state.json")] + sorted(glob.glob(os.path.join(ld, "state-node*.json")))
+            for path in paths:
+                st = L.read_json(path, {}) or {}
+                if st.get("status") == "running" and now - st.get("updated", 0) < fresh and not (
+                        lid == self.lid and str(st.get("job_id")) != self.job):
+                    n = min(len(st.get("slots", {}).get(g, [])) for g in st.get("gpus") or ["0"])
+                elif lid == self.lid and now - self.t0 < fresh:
+                    n = 0
+                else:
+                    continue
+                out.append((lid, lane["owner"], lane.get("lend_to", []), n))
+        self.loads = out
+        return out
 
-    def defer_to_sibling(self, fname, gpu):
-        """멀티노드에서 이미 run이 있는 GPU에 쌓으려는데 옆 노드에 덜 실린 GPU가 있으면 그 노드에 양보한다
-        (12-14 칸18: 먼저 깬 노드가 표 13개를 GPU당 3개씩 가져가고 옆 노드는 비었다). 옆 노드가 메모리·RAM
-        때문에 못 집을 수 있어 3 tick 지나도 표가 남아 있으면 그냥 집는다."""
-        if self.nodes == 1 or not any(r.gpu == gpu for r in self.runs):
-            return False
+    def defer_to_sibling(self, fname, gpu, proj, s):
+        """이미 run이 있는 GPU에 쌓으려는데, 이 run을 받을 수 있는 다른 runner(같은 job 다른 노드나 다른 칸)에
+        덜 실린 GPU가 있으면 그쪽에 양보한다(12-14 칸18: 한 노드가 표 13개를 GPU당 3개씩 가져감, 칸20: 혼자 남은
+        노드가 10개를 쌓는 동안 다른 칸에 빈 GPU 23장). 그쪽이 메모리·RAM 때문에 못 집을 수 있어 3 tick 지나도
+        표가 남아 있으면 그냥 집는다."""
         n = len([r for r in self.runs if r.gpu == gpu])
-        low = self.sibling_min_load()
+        if n == 0:
+            return False
+        low = None
+        for lid, owner, lend_to, m in self.other_loads():
+            if proj != owner and (proj not in lend_to or lid in s.get("avoid_lanes", [])):
+                continue
+            low = m if low is None else min(low, m)
         if low is None or low >= n:
             return False
         first = self.deferred.setdefault(fname, time.time())
@@ -419,18 +439,48 @@ class Runner(object):
                     return True
         return False
 
-    def other_busy(self):
-        if self.nodes == 1:
-            return False
+    BUSY_STALE_S = 900   # /appsdata가 멈추면 상태 갱신이 수 분 밀린다. 이보다 오래된 노드만 죽은 것으로 본다
+
+    def sibling_states(self):
         ld = L.lane_dir(self.root, self.lid)
         for rank in range(self.nodes):
-            if rank == self.rank:
-                continue
-            st = L.read_json(os.path.join(ld, "state-node%d.json" % rank), {}) or {}
-            if (str(st.get("job_id")) == self.job and st.get("slots") and
-                    time.time() - st.get("updated", 0) < max(30, 3 * self.cfg["tick_s"])):
-                return True
-        return False
+            if rank != self.rank:
+                st = L.read_json(os.path.join(ld, "state-node%d.json" % rank), {}) or {}
+                if str(st.get("job_id")) == self.job:
+                    yield rank, st
+
+    def other_busy(self):
+        """같은 job의 다른 노드에 run이 있나(상태가 BUSY_STALE_S 안에 갱신된 노드만)."""
+        return any(st.get("slots") and time.time() - st.get("updated", 0) < self.BUSY_STALE_S
+                   for _, st in self.sibling_states())
+
+    def idle_flag_path(self):
+        return os.path.join(L.lane_dir(self.root, self.lid), "idle-%s" % self.job)
+
+    def idle_flagged(self):
+        return self.nodes > 1 and os.path.exists(self.idle_flag_path())
+
+    def idle_exit_ok(self):
+        """멀티노드 job은 노드가 job 끝까지 우리 것이라 한 노드만 먼저 끝나면 그 노드가 논다(12-14 칸20).
+        rank 0이 모든 노드가 비었을 때 idle 표시를 남기고, 다른 노드는 그 표시를 본 뒤 비면 끝난다.
+        rank 0이 죽었으면(ended가 아닌데 BUSY_STALE_S 넘게 갱신 없음, 또는 상태 없음) 각자 판단한다."""
+        if self.nodes == 1:
+            return True
+        if self.rank == 0:
+            if self.other_busy():
+                return False
+            try:
+                open(self.idle_flag_path(), "w").close()
+            except OSError as ex:
+                self.log("idle 표시 쓰기 실패, 다음 tick에 다시: %s" % ex)
+                return False
+            return True
+        if self.idle_flagged():
+            return True
+        r0 = dict(self.sibling_states()).get(0)
+        r0_dead = r0 is None or (not str(r0.get("status", "")).startswith("ended") and
+                                 time.time() - r0.get("updated", 0) >= self.BUSY_STALE_S)
+        return r0_dead and not self.other_busy()
 
     def run(self):
         signal.signal(signal.SIGUSR1, self.on_signal)
@@ -478,7 +528,7 @@ class Runner(object):
                     self.idle_since = None
                 elif self.idle_since is None:
                     self.idle_since = now
-                elif now - self.idle_since >= self.cfg["idle_exit_s"] and not self.other_busy():
+                elif (now - self.idle_since >= self.cfg["idle_exit_s"] or self.idle_flagged()) and self.idle_exit_ok():
                     self.stop_reason = "idle"
             self.write_lane("stopping" if self.stop_reason else "running")
             if self.stop_reason:
