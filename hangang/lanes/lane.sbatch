@@ -8,7 +8,9 @@ fi
 # B:USR1은 배치 셸에만 온다. 모든 runner는 같은 절대 deadline으로 멈춘다.
 export LANE_DEADLINE_EPOCH=$(( $(date +%s) + LANE_TIME_S - LANE_STOP_MARGIN_S ))
 echo "[lane$1] srun $LANE_NODES nodes, deadline $LANE_DEADLINE_EPOCH"
+# --cpus-per-task가 없으면 task/affinity가 노드당 runner와 그 자식 run 전부를 코어 1개에 묶는다(12-14 lane12·13 실측).
 srun --nodes="$LANE_NODES" --ntasks="$LANE_NODES" --ntasks-per-node=1 \
+    --cpus-per-task="$SLURM_CPUS_ON_NODE" --cpu-bind=none \
     "${LANES_PYTHON:-python3}" "$LANES_ROOT/bin/lane_runner.py" "$@" &
 step=$!
 interrupted=0

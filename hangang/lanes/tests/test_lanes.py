@@ -41,6 +41,49 @@ def _read(path):
         return f.read()
 
 
+class TestFlakyIO(unittest.TestCase):
+    """한강 /appsdata EIO: 쓰기는 몇 번 실패해도 재시도로 성공하고, 이벤트는 끝내 실패해도 오류를 올리지 않는다."""
+    def setUp(self):
+        sys.path.insert(0, LANES)
+        import lanelib
+        self.L = lanelib
+        self.saved = (lanelib.IO_RETRY_S, lanelib.json.dump)
+        lanelib.IO_RETRY_S = (0, 0, 0, 0)
+        self.tmp = tempfile.mkdtemp(prefix="lanes-io-")
+
+    def tearDown(self):
+        self.L.IO_RETRY_S, self.L.json.dump = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def flaky_dump(self, fails):
+        real, left = self.saved[1], [fails]
+        def dump(*a, **k):
+            if left[0]:
+                left[0] -= 1
+                raise OSError(5, "Input/output error")
+            return real(*a, **k)
+        self.L.json.dump = dump
+
+    def test_write_json_retries(self):
+        path = os.path.join(self.tmp, "a", "s.json")
+        self.flaky_dump(3)
+        self.L.write_json(path, {"x": 1})
+        self.assertEqual(self.L.read_json(path), {"x": 1})
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["s.json"], "실패한 tmp가 남으면 안 된다")
+        self.flaky_dump(5)
+        with self.assertRaises(OSError):
+            self.L.write_json(path, {"x": 2})
+        self.assertEqual(self.L.read_json(path), {"x": 1})
+
+    def test_event_never_raises(self):
+        os.makedirs(os.path.join(self.tmp, "logs"))
+        os.chmod(os.path.join(self.tmp, "logs"), 0o500)
+        try:
+            self.L.event(self.tmp, 1, ev="x")
+        finally:
+            os.chmod(os.path.join(self.tmp, "logs"), 0o700)
+
+
 class Sim(unittest.TestCase):
     gpus = 2
     per_gpu = 1
@@ -430,6 +473,31 @@ class TestReclaim(Sim):
         self.assertIn("줄 표 없음", self.ctl("rm", "AnyDexRetarget", "lostticket").stdout)
         self.assertEqual(self.state("AnyDexRetarget", "lostticket")["status"], "cancelled")
         self.assertTrue(os.path.exists(os.path.join(self.root, "runs", "AnyDexRetarget", "lostticket", "CANCEL")))
+
+
+class TestMultiNodeSpread(Sim):
+    """노드당 GPU 1장·GPU당 3개인 2노드 칸에 표가 한꺼번에 들어오면, tick이 먼저 돈 노드가 몰아 가져가지 않는다
+    (12-14 칸18 편중). tick을 늘려 표 3개가 한 tick 안에 들어오게 한다."""
+    gpus = 1
+    per_gpu = 3
+
+    def configure(self):
+        self.cfg["lanes"] = [{"id": 1, "owner": "AnyDexRetarget", "nodes_per_job": 2}]
+        self.cfg.update(tick_s=2, walltime="0:01:30", idle_exit_s=60)
+
+    def test_spread_across_nodes(self):
+        self.add("AnyDexRetarget", "s0", 300, "--step-s 0.3", ram_gb=5)
+        self.assertTrue(self.tick())
+        self.wait(lambda: any(e["ev"] == "launch" for e in self.events()), 15, keeper=False)
+        time.sleep(1)
+        for i in range(1, 4):
+            self.add("AnyDexRetarget", "s%d" % i, 300, "--step-s 0.3", ram_gb=5)
+        self.wait(lambda: len([e for e in self.events() if e["ev"] == "launch"]) == 4, 20, keeper=False)
+        per_node = {}
+        for e in [e for e in self.events() if e["ev"] == "launch"][:4]:
+            per_node[e["node"]] = per_node.get(e["node"], 0) + 1
+        self.assertEqual(sorted(per_node.values()), [2, 2], per_node)
+        self.check_packing()
 
 
 class TestReclaimMulti(Sim):

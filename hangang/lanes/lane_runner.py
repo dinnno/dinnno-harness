@@ -61,6 +61,7 @@ class Runner(object):
         self.idle_since = None
         self.requeued = 0
         self.reclaiming = None
+        self.deferred = {}   # 표 파일 → 옆 노드에 처음 양보한 시각
 
     def log(self, msg):
         print("[lane%d %s] %s" % (self.lid, time.strftime("%F %T"), msg), flush=True)
@@ -125,14 +126,48 @@ class Runner(object):
                 if proj != self.lane["owner"] and self.lid in s.get("avoid_lanes", []):
                     continue
                 g = self.place(e)
+                if g is not None and self.defer_to_sibling(fname, g):
+                    continue
                 who = "lane%d-%s" % (self.lid, self.job)
                 if self.nodes > 1:
                     who += "-node%d" % self.rank
                 if g is None or not L.claim(self.root, proj, fname, who):
                     continue
+                self.deferred.pop(fname, None)
                 self.launch(Run(proj, name, e, s, g))
                 started = True
         return started
+
+    def sibling_min_load(self):
+        """같은 job 다른 노드의 GPU 중 가장 적게 실린 GPU의 run 수. 구간 시작 직후 상태를 아직 안 쓴 노드는 0으로 본다."""
+        ld = L.lane_dir(self.root, self.lid)
+        fresh = max(30, 3 * self.cfg["tick_s"])
+        low = None
+        for rank in range(self.nodes):
+            if rank == self.rank:
+                continue
+            st = L.read_json(os.path.join(ld, "state-node%d.json" % rank), {}) or {}
+            if str(st.get("job_id")) == self.job and st.get("status") == "running" and time.time() - st.get("updated", 0) < fresh:
+                n = min(len(st.get("slots", {}).get(g, [])) for g in st.get("gpus") or ["0"])
+            elif time.time() - self.t0 < fresh:
+                n = 0
+            else:
+                continue
+            low = n if low is None else min(low, n)
+        return low
+
+    def defer_to_sibling(self, fname, gpu):
+        """멀티노드에서 이미 run이 있는 GPU에 쌓으려는데 옆 노드에 덜 실린 GPU가 있으면 그 노드에 양보한다
+        (12-14 칸18: 먼저 깬 노드가 표 13개를 GPU당 3개씩 가져가고 옆 노드는 비었다). 옆 노드가 메모리·RAM
+        때문에 못 집을 수 있어 3 tick 지나도 표가 남아 있으면 그냥 집는다."""
+        if self.nodes == 1 or not any(r.gpu == gpu for r in self.runs):
+            return False
+        n = len([r for r in self.runs if r.gpu == gpu])
+        low = self.sibling_min_load()
+        if low is None or low >= n:
+            return False
+        first = self.deferred.setdefault(fname, time.time())
+        return time.time() - first < 3 * self.cfg["tick_s"]
 
     def start_reclaim(self, now):
         if not self.cfg.get("reclaim", True) or self.reclaiming:
@@ -372,7 +407,10 @@ class Runner(object):
         if self.nodes > 1:
             state.update(node=self.node, rank=self.rank)
             path = "state-node%d.json" % self.rank
-        L.write_json(os.path.join(L.lane_dir(self.root, self.lid), path), state)
+        try:   # 칸 상태는 관찰용이라 끝내 못 써도 runner를 세우지 않는다(다음 tick에 다시 쓴다)
+            L.write_json(os.path.join(L.lane_dir(self.root, self.lid), path), state)
+        except OSError as ex:
+            self.log("칸 상태 쓰기 실패, 다음 tick에 다시: %s" % ex)
 
     def has_work(self):
         for p in [self.lane["owner"]] + self.lane["lend_to"]:
@@ -402,6 +440,7 @@ class Runner(object):
         if not self.startup():
             return 0
         self.ev(ev="segment_start", gpus=self.gpus, deadline=round(self.deadline))
+        self.write_lane("running")   # 옆 노드가 첫 fill에서 이 노드를 보게 먼저 쓴다
         self.log("구간 %d 시작, GPU %s, 저장 시작 %s" % (self.segment, ",".join(self.gpus), time.strftime("%F %T", time.localtime(self.deadline))))
         last = time.time()
         while True:
@@ -425,7 +464,10 @@ class Runner(object):
                 if r.result is not None:
                     self.settle(r)
                 else:
-                    L.save_state(self.root, r.proj, r.name, r.s)
+                    try:   # 진행 중 run의 주기 저장(GPU 시간 등)은 다음 tick에 다시 쓴다
+                        L.save_state(self.root, r.proj, r.name, r.s)
+                    except OSError as ex:
+                        self.log("상태 쓰기 실패 %s, 다음 tick에 다시: %s" % (r.key, ex))
             if self.stop_reason is None:
                 self.service_reclaim()
                 self.fill([self.lane["owner"]])

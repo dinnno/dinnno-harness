@@ -19,6 +19,7 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -134,14 +135,37 @@ def read_json(path, default=None):
         return default
 
 
+IO_RETRY_S = (1, 2, 4, 8)   # 한강 /appsdata(Lustre)가 흔들릴 때 EIO가 잠깐 난다(12-14 lane19 runner가 이걸로 죽음)
+
+
+def retry_io(fn):
+    """OSError면 IO_RETRY_S 간격으로 다시 시도하고, 끝까지 실패하면 마지막 오류를 올린다."""
+    for wait in IO_RETRY_S + (None,):
+        try:
+            return fn()
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def write_json(path, obj):
-    d = os.path.dirname(path)
-    if not os.path.isdir(d):
-        os.makedirs(d, exist_ok=True)
-    tmp = "%s.tmp%d" % (path, os.getpid())
-    with open(tmp, "w") as f:
-        json.dump(obj, f, indent=1, ensure_ascii=False)
-    os.replace(tmp, path)
+    def once():
+        d = os.path.dirname(path)
+        if not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = "%s.tmp%d" % (path, os.getpid())
+        try:
+            with open(tmp, "w") as f:
+                json.dump(obj, f, indent=1, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    retry_io(once)
 
 
 def run_dir(root, proj, name):
@@ -162,10 +186,17 @@ def event(root, lid, **kv):
     kv["t"] = round(time.time(), 2)
     kv["lane"] = lid
     d = os.path.join(root, "logs")
-    if not os.path.isdir(d):
-        os.makedirs(d)
-    with open(os.path.join(d, "events-lane%s.jsonl" % lid), "a") as f:
-        f.write(json.dumps(kv, ensure_ascii=False) + "\n")
+    line = json.dumps(kv, ensure_ascii=False) + "\n"
+
+    def once():
+        if not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "events-lane%s.jsonl" % lid), "a") as f:
+            f.write(line)
+    try:
+        retry_io(once)
+    except OSError as ex:   # 이벤트는 기록일 뿐이라 잃어도 runner를 세우지 않는다
+        sys.stderr.write("event 기록 실패(%s): %s" % (ex, line))
 
 
 def load_run(root, proj, name):
