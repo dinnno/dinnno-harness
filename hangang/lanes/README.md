@@ -46,7 +46,7 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 | `collect` | | 이 run만의 회수 규칙(없으면 설정의 프로젝트 규칙). `include`는 out 기준 glob, `latest:<glob>`은 가장 최근 것 하나만. `when: done`은 끝난 run에서 한 번만 |
 | `out`, `hours`, `env`, `note` | | 출력 경로(cwd 기준, 회수 기준점), 예상 시간(표시용), 추가 환경변수, 메모 |
 
-명령이 받는 환경변수: `CUDA_VISIBLE_DEVICES`(그 run의 GPU 하나), `LANE_OUT`, `LANE_RUN`, `LANE_PROJECT`, `LANE_LAUNCH`(fresh/resume/retry), `LANE_ATTEMPT`, `LANE_RUN_SEGMENT`, `LANE_FIRST_START`(이 run이 처음 시작한 epoch, 구간이 바뀌어도 그대로 — 체인 전체 종료 시각을 스스로 재는 프로젝트용), `LANE_SEGMENT_END`(이번 구간 저장 신호 시각), 검사 명령에는 `LANE_STOP_SENT_AT`.
+명령이 받는 환경변수: `CUDA_VISIBLE_DEVICES`(그 run의 GPU 하나), `LANE_OUT`, `LANE_RUN`, `LANE_PROJECT`, `LANE_LAUNCH`(fresh/resume/retry), `LANE_ATTEMPT`, `LANE_RUN_SEGMENT`, `LANE_FIRST_START`(이 run이 처음 시작한 epoch, 구간이 바뀌어도 그대로 — 체인 전체 종료 시각을 스스로 재는 프로젝트용), `LANE_SEGMENT_END`(이번 구간 저장 신호 시각), 검사 명령에는 `LANE_STOP_SENT_AT`(Lustre의 초 단위 mtime에서 같은 초에 만든 저장물도 잡도록 신호 epoch의 직전 정수 초).
 
 자기 체인 종료 시각(예: 첫 시작 + max_wall_seconds)에 스스로 끝내는 프로젝트는, 그렇게 끝난 상태도 `done_check`가 통과하게 적는다. 아니면 "done 없이 종료"로 실패 처리되어 재시도된다.
 
@@ -54,7 +54,7 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 
 ## 운영(wrapper)
 
-- 칸 소유와 빌려주기는 설정의 `lanes`(`owner`, `lend_to`). 슬롯이 빌 때마다 주인 줄을 먼저 보고, 비었을 때만 `lend_to` 순서로 빌려준다. 빌린 run은 구간 끝에 자기 프로젝트 줄 앞으로 돌아가므로, 주인 run이 들어오면 늦어도 다음 구간 경계에서 칸이 주인에게 돌아간다.
+- 칸 소유와 빌려주기는 설정의 `lanes`(`owner`, `lend_to`). 슬롯이 빌 때마다 주인 줄을 먼저 보고, 비었을 때만 `lend_to` 순서로 빌려준다. 주인 run이 줄에 있는데 자리가 없으면 기본 `reclaim: true`가 빌린 run을 필요한 수만큼 저장·중지하고 자기 프로젝트 줄 앞(prio 0)에 돌려보낸 뒤 주인 run을 즉시 시작한다. `reclaim: false`로 끌 수 있다. 가장 최근에 시작한 run부터 고르고, 선점된 run은 같은 칸에 다시 빌려 오지 않는다. 멀티노드에서는 주인 줄 표를 예약해 run 하나에 여러 노드가 동시에 선점하지 않게 한다. 선점 이력은 `lanectl status`의 최근 선점과 `status --json`의 `preempted_by`·`preempted_at`에 표시된다.
 - 한 GPU에 싣는 run 수는 전역 `max_runs_per_gpu`, 칸마다 다르게 하려면 그 칸에 `"max_runs_per_gpu": N`. 어느 쪽이든 run이 신고한 `gpu_mem_gb` 합이 카드를, `ram_gb` 합이 노드를 넘으면 싣지 않는다. 바뀐 값은 다음 칸 job부터 먹는다(job은 시작할 때 설정을 읽는다).
 - 전역 `nodes_per_job`은 기본 1이고 칸마다 덮어쓸 수 있다. 2 이상이면 한강 필수 조건인 `sbatch -N k --exclusive`로 노드를 받고 `srun`이 노드마다 runner 하나를 띄운다. 각 runner는 자기 노드의 GPU와 RAM 안에서 줄을 나눠 가져간다. `status`의 GPU 슬롯은 노드 이름을 함께 표시한다. 배치 셸이 모든 runner 종료 뒤 한 번만 다음 구간을 제출한다. 이미 실행 중인 단일노드 job은 그대로 끝나고 다음 job부터 새 노드 수를 쓴다.
 - 멀티노드에서 줄이 비고 모든 노드에 실행 중인 run이 없으면 `idle_exit_s` 뒤 runner들이 종료한다. 다른 노드가 학습 중이면 빈 노드의 runner는 새 run을 받을 수 있게 기다린다. Slurm은 job 중 노드 일부를 반환하지 못하므로 전체 유휴일 때 job을 끝내 할당을 돌려준다.

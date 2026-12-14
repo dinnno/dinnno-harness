@@ -23,12 +23,16 @@ ap.add_argument("--always-crash", action="store_true")
 ap.add_argument("--max-wall-s", type=float)
 ap.add_argument("--config")
 ap.add_argument("--tag", default="")
+ap.add_argument("--coarse-mtime", action="store_true")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 
 def ck(name):
     os.makedirs(os.path.join(a.out, name), exist_ok=True)
     open(os.path.join(a.out, name, "ok"), "w").close()
+    if a.coarse_mtime and name.startswith("stop"):
+        sec = int(time.time())
+        os.utime(os.path.join(a.out, name), (sec, sec))
 
 steps = [int(m.group(1)) for d in os.listdir(a.out) for m in [re.fullmatch(r"(?:step|stop)(\d+)", d)]
          if m and os.path.exists(os.path.join(a.out, d, "ok"))]

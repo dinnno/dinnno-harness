@@ -7,6 +7,8 @@ run 끝 판정은 프로세스 종료가 아니라 산출물이다(Isaac Kit이 
   done_check 통과        → done_grace_s 뒤 프로세스 그룹 SIGKILL, done
   fail_check 통과·max_hours 초과·done 없이 프로세스 종료 → SIGKILL, 실패. retries 남으면 이어받기로 줄 앞에
   watch.cmd 종료 코드 == stop_exit → SIGKILL, watch_stop(끝), 슬롯은 다음 run으로
+주인 줄에 run이 생겨 자리가 부족하면 가장 최근 빌린 run부터 필요한 만큼 같은 저장 경로로 멈추고,
+자기 프로젝트 줄 앞으로 되돌린 뒤 주인 run을 시작한다(주인 표 예약으로 멀티노드 중복 선점 방지).
 구간 끝(Slurm USR1 또는 시작+시간−stop_margin_s 중 먼저):
   on_stop=signal: stop_signal(기본 USR1) 보냄 → save_check 통과(없으면 프로세스 종료)까지 save_timeout_s 기다림
                   → SIGKILL. 시간 안에 안 되면 그냥 SIGKILL(이어받기 명령이 마지막 ckpt로 잇는다)
@@ -14,6 +16,7 @@ run 끝 판정은 프로세스 종료가 아니라 산출물이다(Isaac Kit이 
   → 끝나지 않은 run은 이어받기로 줄 앞에 되돌리고, 할 일이 남았으면 자기 칸을 다시 낸다(afterany 의존).
 """
 import os
+import itertools
 import signal
 import socket
 import subprocess
@@ -34,6 +37,7 @@ class Run(object):
         self.done_at = None      # done_check가 처음 통과한 시각
         self.stop_sent = None    # 구간 끝 신호를 보낸 시각
         self.result = None       # 끝났으면 (상태, 이유)
+        self.preempt_for = None
 
 
 class Runner(object):
@@ -56,6 +60,7 @@ class Runner(object):
         self.stop_reason = None
         self.idle_since = None
         self.requeued = 0
+        self.reclaiming = None
 
     def log(self, msg):
         print("[lane%d %s] %s" % (self.lid, time.strftime("%F %T"), msg), flush=True)
@@ -81,8 +86,11 @@ class Runner(object):
             return False
         live = set(j["id"] for j in jobs if j["state"] in L.LIVE)
         n = L.sweep_orphans(self.cfg, live) if self.rank == 0 else 0
+        recovered = L.recover_reclaims(self.root, live) if self.rank == 0 else 0
         if n:
             self.log("고아 run %d개를 이어받기로 되돌림" % n)
+        if recovered:
+            self.log("고아 선점 예약 %d개를 줄로 되돌림" % recovered)
         return True
 
     # ------------------------------------------------------------ 배치
@@ -91,13 +99,15 @@ class Runner(object):
         rs = [r for r in self.runs if r.gpu == gpu]
         return len(rs), sum(r.e["gpu_mem_gb"] for r in rs)
 
-    def place(self, e):
+    def place(self, e, excluding=()):
         """들어갈 GPU(빈 것 먼저, 그다음 여유 메모리 큰 것). 없으면 None."""
-        if sum(r.e["ram_gb"] for r in self.runs) + e["ram_gb"] > self.cfg["node_ram_gb"]:
+        active = [r for r in self.runs if r not in excluding]
+        if sum(r.e["ram_gb"] for r in active) + e["ram_gb"] > self.cfg["node_ram_gb"]:
             return None
         best = None
         for g in self.gpus:
-            n, mem = self.load_on(g)
+            rs = [r for r in active if r.gpu == g]
+            n, mem = len(rs), sum(r.e["gpu_mem_gb"] for r in rs)
             if n >= L.runs_per_gpu(self.cfg, self.lane) or mem + e["gpu_mem_gb"] > self.cfg["gpu_mem_gb"]:
                 continue
             key = (n, mem)
@@ -105,12 +115,14 @@ class Runner(object):
                 best = (key, g)
         return best and best[1]
 
-    def fill(self):
+    def fill(self, projects=None):
         started = False
-        for proj in [self.lane["owner"]] + self.lane["lend_to"]:
+        for proj in (projects if projects is not None else [self.lane["owner"]] + self.lane["lend_to"]):
             for fname, name in L.tickets(self.root, proj):
                 e, s = L.load_run(self.root, proj, name)
                 if e is None or s is None:
+                    continue
+                if proj != self.lane["owner"] and self.lid in s.get("avoid_lanes", []):
                     continue
                 g = self.place(e)
                 who = "lane%d-%s" % (self.lid, self.job)
@@ -121,6 +133,61 @@ class Runner(object):
                 self.launch(Run(proj, name, e, s, g))
                 started = True
         return started
+
+    def start_reclaim(self, now):
+        if not self.cfg.get("reclaim", True) or self.reclaiming:
+            return
+        owner = self.lane["owner"]
+        borrowed = sorted((r for r in self.runs if r.proj != owner and r.stop_sent is None and
+                           r.done_at is None and r.result is None),
+                          key=lambda r: r.s["started"], reverse=True)
+        if not borrowed:
+            return
+        for fname, name in L.tickets(self.root, owner):
+            e, s = L.load_run(self.root, owner, name)
+            if e is None or s is None or self.place(e) is not None:
+                continue
+            chosen = None
+            for count in range(1, len(borrowed) + 1):
+                for subset in itertools.combinations(borrowed, count):
+                    if self.place(e, subset) is not None:
+                        chosen = subset
+                        break
+                if chosen is not None:
+                    break
+            if chosen is None:
+                continue
+            path = L.reserve_reclaim(self.root, owner, fname, self.lid, self.job, self.rank)
+            if path is None:
+                continue
+            self.reclaiming = (path, owner, name, e, s, chosen)
+            for r in chosen:
+                r.preempt_for = owner + "/" + name
+                self.begin_stop(r, now)
+            return
+
+    def service_reclaim(self):
+        if self.reclaiming is None:
+            return
+        path, owner, name, e, s, chosen = self.reclaiming
+        if self.stop_reason:
+            L.release_reclaim(self.root, owner, path)
+            self.reclaiming = None
+            return
+        if any(r in self.runs for r in chosen):
+            return
+        current = L.load_run(self.root, owner, name)[1]
+        if current is None or current["status"] == "cancelled" or os.path.exists(os.path.join(L.run_dir(self.root, owner, name), "CANCEL")):
+            os.remove(path)
+            self.reclaiming = None
+            return
+        gpu = self.place(e)
+        if gpu is None:
+            L.release_reclaim(self.root, owner, path)
+        else:
+            self.launch(Run(owner, name, e, s, gpu))
+            os.remove(path)
+        self.reclaiming = None
 
     def env_for(self, r, launch):
         env = dict(os.environ)
@@ -135,7 +202,8 @@ class Runner(object):
             "LANE_SEGMENT_END": str(int(self.deadline)), "LANE_ID": str(self.lid), "LANE_JOB_ID": self.job,
         })
         if r.stop_sent:
-            env["LANE_STOP_SENT_AT"] = str(int(r.stop_sent))
+            # 한강 Lustre는 mtime을 초 단위로 기록한다. 같은 초의 새 저장물도 -newermt가 잡도록 한다.
+            env["LANE_STOP_SENT_AT"] = str(int(r.stop_sent) - 1)
         return env
 
     def launch(self, r):
@@ -145,7 +213,7 @@ class Runner(object):
         if s.get("first_start") is None:
             s["first_start"] = time.time()
         s.update(status="running", lane=self.lid, job_id=self.job, gpu=r.gpu, segments=s["segments"] + 1,
-                 launches=s["launches"] + 1, started=round(time.time()),
+                 launches=s["launches"] + 1, started=time.time(),
                  token="%d-%s-%s-%d-%s" % (self.lid, self.job, r.name, s["launches"] + 1, os.urandom(4).hex()))
         if self.nodes > 1:
             s["node"] = self.node
@@ -193,6 +261,8 @@ class Runner(object):
 
     def finish(self, r, status, why):
         L.kill_run(r.s["pgid"], r.s["token"])
+        if status == "stopped" and r.preempt_for:
+            why = "주인 %s 선점: %s" % (r.preempt_for, why)
         r.result = (status, why)
 
     def step_run(self, r, now, alive):
@@ -232,6 +302,12 @@ class Runner(object):
 
     def begin_stop(self, r, now):
         r.stop_sent = now
+        if r.preempt_for:
+            r.s["preempted_by"] = r.preempt_for
+            r.s["preempted_at"] = round(now, 2)
+            r.s.setdefault("avoid_lanes", []).append(self.lid)
+            L.save_state(self.root, r.proj, r.name, r.s)
+            self.ev(ev="preempt", run=r.key, preempted_by=r.preempt_for, gpu=r.gpu)
         if r.e["on_stop"] == "kill" or self.stop_reason == "SIGTERM":
             self.ev(ev="stop_kill", run=r.key)
             return self.finish(r, "stopped", "구간 끝, 바로 SIGKILL(주기 ckpt로 이어받기)")
@@ -299,7 +375,11 @@ class Runner(object):
         L.write_json(os.path.join(L.lane_dir(self.root, self.lid), path), state)
 
     def has_work(self):
-        return any(L.tickets(self.root, p) for p in [self.lane["owner"]] + self.lane["lend_to"])
+        for p in [self.lane["owner"]] + self.lane["lend_to"]:
+            for _, name in L.tickets(self.root, p):
+                if p == self.lane["owner"] or self.lid not in (L.load_run(self.root, p, name)[1] or {}).get("avoid_lanes", []):
+                    return True
+        return False
 
     def other_busy(self):
         if self.nodes == 1:
@@ -347,7 +427,11 @@ class Runner(object):
                 else:
                     L.save_state(self.root, r.proj, r.name, r.s)
             if self.stop_reason is None:
-                self.fill()
+                self.service_reclaim()
+                self.fill([self.lane["owner"]])
+                self.start_reclaim(now)
+                if self.reclaiming is None:
+                    self.fill(self.lane["lend_to"])
                 if self.runs:
                     self.idle_since = None
                 elif self.idle_since is None:
@@ -355,6 +439,8 @@ class Runner(object):
                 elif now - self.idle_since >= self.cfg["idle_exit_s"] and not self.other_busy():
                     self.stop_reason = "idle"
             self.write_lane("stopping" if self.stop_reason else "running")
+            if self.stop_reason:
+                self.service_reclaim()
             if self.stop_reason and not self.runs:
                 break
             time.sleep(self.cfg["tick_s"])

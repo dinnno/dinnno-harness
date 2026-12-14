@@ -64,11 +64,15 @@ def h_rm(cfg, a):
     e, s = L.load_run(cfg["root"], a.project, a.name)
     if s is None:
         raise SystemExit("없는 run %s/%s" % (a.project, a.name))
-    if s["status"] == "queued" and L.drop_ticket(cfg["root"], a.project, a.name):
+    if s["status"] == "queued":
+        found = L.drop_ticket(cfg["root"], a.project, a.name)
+        if not found:
+            # 예약 중인 표와 경합한 경우에도 launch 직전/직후 CANCEL 검사가 잡는다.
+            open(os.path.join(L.run_dir(cfg["root"], a.project, a.name), "CANCEL"), "w").close()
         s["status"] = "cancelled"
         L.save_state(cfg["root"], a.project, a.name, s)
-        print("줄에서 뺌: %s/%s" % (a.project, a.name))
-    elif s["status"] in ("running", "queued"):
+        print("줄에서 뺌: %s/%s%s" % (a.project, a.name, " (줄 표 없음)" if not found else ""))
+    elif s["status"] == "running":
         open(os.path.join(L.run_dir(cfg["root"], a.project, a.name), "CANCEL"), "w").close()
         print("끄기 요청: %s/%s (다음 tick에 칸이 SIGKILL)" % (a.project, a.name))
     else:
@@ -289,6 +293,13 @@ def render(st, stale=None):
     for p, v in st["projects"].items():
         c = ", ".join("%s %d" % kv for kv in sorted(v["counts"].items())) or "run 없음"
         lines.append("%-15s 줄 %d개 | %s | run GPU-h %.1f" % (p, v["queue"], c, v["gpu_hours"]))
+    recent = sorted((r for r in st.get("runs", []) if r.get("preempted_at")),
+                    key=lambda r: r["preempted_at"], reverse=True)[:10]
+    if recent:
+        lines.append("최근 선점:")
+        for r in recent:
+            when = time.strftime("%m-%d %H:%M", time.localtime(r["preempted_at"]))
+            lines.append("    %s %s/%s → %s" % (when, r["project"], r["name"], r["preempted_by"]))
     return "\n".join(lines)
 
 

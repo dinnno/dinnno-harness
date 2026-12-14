@@ -39,6 +39,7 @@ DEFAULTS = {
     "done_grace_s": 30,
     "tick_s": 30,
     "check_every_s": 60,
+    "reclaim": True,
     "check_timeout_s": 120,
     "idle_exit_s": 600,
     "min_segment_s": 3600,
@@ -219,6 +220,49 @@ def claim(root, proj, fname, who):
         return False
     os.remove(dst)
     return True
+
+
+def reserve_reclaim(root, proj, fname, lid, job, rank):
+    """주인 줄 표 하나를 runner에 예약한다. rename으로 노드 간 중복 예약을 막는다."""
+    d = os.path.join(root, "queue", ".reclaim", str(job), str(lid), str(rank), proj)
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, fname)
+    try:
+        os.rename(os.path.join(root, "queue", proj, fname), dst)
+    except OSError:
+        return None
+    return dst
+
+
+def release_reclaim(root, proj, path):
+    """구간 종료나 runner 장애 때 예약한 줄 표를 원래 줄로 돌린다."""
+    name = os.path.basename(path).split("-", 2)[2]
+    state = load_run(root, proj, name)[1]
+    if state and state.get("status") == "cancelled":
+        os.remove(path)
+        return
+    os.makedirs(os.path.join(root, "queue", proj), exist_ok=True)
+    try:
+        os.rename(path, os.path.join(root, "queue", proj, os.path.basename(path)))
+    except OSError:
+        pass
+
+
+def recover_reclaims(root, live_ids):
+    base = os.path.join(root, "queue", ".reclaim")
+    count = 0
+    for job in os.listdir(base) if os.path.isdir(base) else []:
+        if job in live_ids:
+            continue
+        for lid in os.listdir(os.path.join(base, job)):
+            for rank in os.listdir(os.path.join(base, job, lid)):
+                rd = os.path.join(base, job, lid, rank)
+                for proj in os.listdir(rd):
+                    pd = os.path.join(rd, proj)
+                    for fname in os.listdir(pd):
+                        release_reclaim(root, proj, os.path.join(pd, fname))
+                        count += 1
+    return count
 
 
 def drop_ticket(root, proj, name):
@@ -535,6 +579,7 @@ def status(cfg, jobs=None, with_sacct=True):
             "sacct_gpu_hours": sacct_usage(cfg) if with_sacct else None,
             "runs": [{"project": p, "name": n, "status": s["status"], "lane": s.get("lane"), "gpu": s.get("gpu"),
                       "node": s.get("node"),
+                      "preempted_by": s.get("preempted_by"), "preempted_at": s.get("preempted_at"),
                       "attempts": s.get("attempts", 0), "segments": s.get("segments", 0),
                       "gpu_hours": round(s.get("gpu_hours", 0.0), 3), "gpu_mem_gb": e["gpu_mem_gb"],
                       "ram_gb": e["ram_gb"], "hours": e.get("hours"), "out": out_path(e)}

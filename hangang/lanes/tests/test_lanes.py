@@ -376,9 +376,74 @@ class TestMultiNode(Sim):
         self.wait(lambda: any(e["ev"] == "resubmit" and not e["ok"] for e in self.events()), 15,
                   keeper=False)
         self.wait(self.all_final, 40)
-        starts = [e for e in self.events() if e["ev"] == "segment_start" and e["rank"] == 0]
+        starts = [e for e in self.events() if e["ev"] == "segment_start" and e["lane"] == 1 and e.get("rank") == 0]
         self.assertEqual(starts[0]["segment"], 1)
         self.assertEqual(starts[1]["segment"], 2, "keeper가 노드 상태에서 다음 구간 번호를 읽어야 한다")
+
+
+class TestReclaim(Sim):
+    def configure(self):
+        self.cfg["lanes"] = [{"id": 1, "owner": "AnyDexRetarget", "lend_to": ["WrenchPlay"]}]
+
+    def borrowed(self, n):
+        for i in range(n):
+            name = "borrow%d" % i
+            self.add("WrenchPlay", name, 100, "--step-s 0.3 --coarse-mtime",
+                     save_check="find runs/%s -maxdepth 1 -name 'stop*' -newermt @$LANE_STOP_SENT_AT | grep -q ." % name)
+        self.assertTrue(self.tick())
+        self.wait(lambda: len([e for e in self.events() if e["ev"] == "launch" and
+                               e["run"].startswith("WrenchPlay/")]) == n, 10, keeper=False)
+
+    def test_one_owner_preempts_one_and_resumes_queue(self):
+        self.borrowed(2)
+        self.add("AnyDexRetarget", "owner", 100, "--step-s 0.3")
+        self.wait(lambda: any(e["ev"] == "launch" and e["run"] == "AnyDexRetarget/owner"
+                              for e in self.events()), 8, keeper=False)
+        ev = self.events()
+        pre = [e for e in ev if e["ev"] == "preempt"]
+        self.assertEqual(len(pre), 1, pre)
+        self.assertFalse(any(e["ev"] == "save_timeout" and e["run"] == pre[0]["run"] for e in ev))
+        self.assertTrue(any(e["ev"] == "end" and e["run"] == pre[0]["run"] and "save_check" in e["why"] for e in ev))
+        self.assertEqual(pre[0]["run"], "WrenchPlay/borrow1", "최근 시작한 빌린 run 우선")
+        s = self.state("WrenchPlay", "borrow1")
+        self.assertEqual(s["status"], "queued")
+        self.assertEqual(s["preempted_by"], "AnyDexRetarget/owner")
+        self.assertIn(1, s["avoid_lanes"])
+        self.assertTrue(any(f.startswith("0-") and f.endswith("-borrow1")
+                            for f, _ in L.tickets(self.root, "WrenchPlay")))
+        self.assertTrue(any(f.startswith("stop") for f in
+                            os.listdir(os.path.join(self.hg, "WrenchPlay", "runs", "borrow1"))))
+        status = json.loads(self.ctl("status", "--json").stdout)
+        row = next(r for r in status["runs"] if r["name"] == "borrow1")
+        self.assertEqual(row["preempted_by"], "AnyDexRetarget/owner")
+        self.assertIn("최근 선점", self.ctl("status").stdout)
+
+    def test_no_owner_queue_no_preemption(self):
+        self.borrowed(2)
+        time.sleep(1)
+        self.assertFalse(any(e["ev"] == "preempt" for e in self.events()))
+
+    def test_rm_queued_without_ticket(self):
+        self.add("AnyDexRetarget", "lostticket", 10)
+        fname = L.tickets(self.root, "AnyDexRetarget")[0][0]
+        self.assertTrue(L.claim(self.root, "AnyDexRetarget", fname, "simulate-lost-claim"))
+        self.assertIn("줄 표 없음", self.ctl("rm", "AnyDexRetarget", "lostticket").stdout)
+        self.assertEqual(self.state("AnyDexRetarget", "lostticket")["status"], "cancelled")
+        self.assertTrue(os.path.exists(os.path.join(self.root, "runs", "AnyDexRetarget", "lostticket", "CANCEL")))
+
+
+class TestReclaimMulti(Sim):
+    borrowed = TestReclaim.borrowed
+    def configure(self):
+        self.cfg["lanes"] = [{"id": 1, "owner": "AnyDexRetarget", "lend_to": ["WrenchPlay"],
+                              "nodes_per_job": 2}]
+
+    def test_one_owner_only_one_node_preempts(self):
+        self.borrowed(4)
+        self.add("AnyDexRetarget", "owner", 100, "--step-s 0.3")
+        self.wait(lambda: any(e["ev"] == "launch" and e["run"] == "AnyDexRetarget/owner"
+                              for e in self.events()), 8, keeper=False)
+        self.assertEqual(len([e for e in self.events() if e["ev"] == "preempt"]), 1)
 
 
 class TestStrictLimitAndSocket(Sim):
