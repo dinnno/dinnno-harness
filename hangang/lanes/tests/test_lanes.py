@@ -14,10 +14,14 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 LANES = os.path.dirname(TESTS)
 TRAIN = os.path.join(TESTS, "fake_train.py")
+sys.path.insert(0, LANES)
+import lanelib as L
+import lanectl as C
 
 
 def _alive_with(pid, *needles):
@@ -49,7 +53,7 @@ class Sim(unittest.TestCase):
         self.root = os.path.join(self.hg, "shared", "lanes")
         bind = os.path.join(self.tmp, "bin")
         os.makedirs(bind)
-        for t in ("sbatch", "squeue", "sacct", "scancel"):
+        for t in ("sbatch", "srun", "squeue", "sacct", "scancel"):
             os.symlink(os.path.join(TESTS, "fakeslurm.py"), os.path.join(bind, t))
         self.down = os.path.join(self.tmp, "SSH_DOWN")
         self.env = dict(os.environ, PATH=bind + ":" + os.environ["PATH"], FAKESLURM_DIR=os.path.join(self.tmp, "slurm"),
@@ -150,7 +154,7 @@ class Sim(unittest.TestCase):
         live = {}
         peak = {"per_gpu": 0, "ram": 0}
         for e in self.events():
-            k = (e["lane"], e.get("job"), e.get("gpu"))
+            k = (e["lane"], e.get("job"), e.get("node"), e.get("gpu"))
             if e["ev"] == "launch":
                 live[e["run"]] = (k, e["gpu_mem_gb"], e["ram_gb"])
             elif e["ev"] == "end":
@@ -161,7 +165,7 @@ class Sim(unittest.TestCase):
             node = {}
             for (kk, mem, ram) in live.values():
                 gpu.setdefault(kk, []).append(mem)
-                node[kk[:2]] = node.get(kk[:2], 0) + ram
+                node[kk[:3]] = node.get(kk[:3], 0) + ram
             for mems in gpu.values():
                 self.assertLessEqual(len(mems), self.per_gpu)
                 self.assertLessEqual(sum(mems), 144)
@@ -331,6 +335,52 @@ class TestFourGpuPacking(Sim):
         print("\n--- 4GPU 끝 현황 ---\n" + self.ctl("status").stdout)
 
 
+class TestMultiNode(Sim):
+    """칸 하나가 두 노드를 쓰고 각 노드가 저장한 뒤 job이 한 번만 재제출된다."""
+    def configure(self):
+        self.cfg["lanes"] = [{"id": 1, "owner": "AnyDexRetarget", "nodes_per_job": 2},
+                             {"id": 2, "owner": "AnyDexRetarget"}]
+
+    def test_two_nodes_resume_once(self):
+        for i in range(4):
+            self.add("AnyDexRetarget", "m%d" % i, 35, "--step-s 0.3")
+        self.assertTrue(self.tick())
+        self.wait(lambda: len([e for e in self.events() if e["ev"] == "launch"]) == 4, 10, keeper=False)
+        jobs = self.slurm_jobs()
+        self.assertEqual(len(jobs), 1, "두 노드 용량이면 칸 job 하나만 낸다")
+        first = next(iter(jobs))
+        self.assertEqual(jobs[first]["nodes"], 2)
+        self.wait(lambda: len(json.loads(self.ctl("status", "--json").stdout)["lanes"][0].get("nodes", [])) == 2,
+                  5, keeper=False)
+        st = json.loads(self.ctl("status", "--json").stdout)
+        self.assertEqual(len(st["lanes"][0]["nodes"]), 2)
+        self.assertEqual(len(st["lanes"][0]["slots"]), 4)
+        self.wait(self.all_final, 60)
+        ev = self.events()
+        first_launch = [e for e in ev if e["ev"] == "launch" and e["job"] == first]
+        self.assertEqual({e["node"] for e in first_launch}, {"simnode0", "simnode1"})
+        stopped = [e for e in ev if e["ev"] == "end" and e["job"] == first and e["status"] == "stopped"]
+        self.assertEqual({e["node"] for e in stopped}, {"simnode0", "simnode1"})
+        self.assertEqual(len(stopped), 4)
+        self.assertEqual({e["node"] for e in ev if e["ev"] == "stop_signal" and e["job"] == first},
+                         {"simnode0", "simnode1"})
+        self.assertEqual(len([e for e in ev if e["ev"] == "resubmit" and e["job"] == first]), 1)
+        self.assertTrue(all(len(self.progress("AnyDexRetarget", "m%d" % i)) >= 2 for i in range(4)))
+        self.check_packing()
+
+    def test_keeper_keeps_segment_number(self):
+        self.env["FAKESLURM_MAX_SUBMIT"] = "1"
+        for i in range(4):
+            self.add("AnyDexRetarget", "q%d" % i, 35, "--step-s 0.3")
+        self.assertTrue(self.tick())
+        self.wait(lambda: any(e["ev"] == "resubmit" and not e["ok"] for e in self.events()), 15,
+                  keeper=False)
+        self.wait(self.all_final, 40)
+        starts = [e for e in self.events() if e["ev"] == "segment_start" and e["rank"] == 0]
+        self.assertEqual(starts[0]["segment"], 1)
+        self.assertEqual(starts[1]["segment"], 2, "keeper가 노드 상태에서 다음 구간 번호를 읽어야 한다")
+
+
 class TestStrictLimitAndSocket(Sim):
     """사용자당 job 5개가 PENDING 포함이라 자기 재제출이 막히는 경우 + ssh 끊김 + job이 죽은 고아 run."""
     max_submit = 5
@@ -383,6 +433,22 @@ class TestStrictLimitAndSocket(Sim):
         self.assertTrue(any(e["ev"] == "requeue" and "orphan" in e["why"] for e in ev), "죽은 job의 run을 되돌려야 한다")
         for i in range(1, 5):
             self.assertEqual(self.state("AnyDexRetarget", "o%d" % i)["status"], "done")
+
+
+class TestRemoteTimeout(unittest.TestCase):
+    def test_remote_limit_and_keeper_backoff(self):
+        cfg = {"ssh": ["ssh", "-o", "BatchMode=yes", "hangang"], "root": "/appsdata/dev/lanes",
+               "remote_python": "python3", "remote_timeout_s": 240, "keeper_every_s": 120}
+        self.assertEqual(L.remote_cmd(cfg, ["tick"])[-1],
+                         "timeout -k 10 240 python3 /appsdata/dev/lanes/bin/lanectl.py --here tick")
+        with mock.patch.object(C, "sync_config"), mock.patch.object(C.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="ok", stderr="")
+            self.assertEqual(C.remote(cfg, ["tick"]), "ok")
+            self.assertEqual(run.call_args[1]["timeout"], 300)
+            run.return_value.returncode = 124
+            with self.assertRaises(C.SshDown):
+                C.remote(cfg, ["tick"])
+        self.assertEqual([C.keeper_delay(cfg, n) for n in range(4)], [120, 240, 480, 600])
 
 
 if __name__ == "__main__":

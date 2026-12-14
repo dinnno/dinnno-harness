@@ -106,8 +106,8 @@ def h_tick(cfg, _a):
     orphans = L.sweep_orphans(cfg, live)
     out = {"orphans": orphans, "submitted": [], "errors": []}
     for lid, why in L.plan_submissions(cfg, jobs):
-        st = L.read_json(os.path.join(L.lane_dir(cfg["root"], lid), "state.json"), {}) or {}
-        ok, msg = L.submit_lane(cfg, lid, (st.get("segment") or 0) + 1)
+        segment = max([s.get("segment", 0) for s in L.lane_states(cfg["root"], lid)] or [0]) + 1
+        ok, msg = L.submit_lane(cfg, lid, segment)
         (out["submitted"] if ok else out["errors"]).append({"lane": lid, "for": why, "msg": msg})
         L.event(cfg["root"], lid, ev="keeper_submit", ok=ok, msg=msg, project=why)
     out["status"] = L.status(cfg, L.my_jobs())
@@ -154,13 +154,16 @@ def sync_config(cfg):
         f.write(h)
 
 
-def remote(cfg, args, stdin=None, timeout=300):
+def remote(cfg, args, stdin=None):
     sync_config(cfg)
+    timeout = cfg["remote_timeout_s"] + 60
     try:
         r = subprocess.run(L.remote_cmd(cfg, args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise SshDown("ssh %ds 응답 없음" % timeout)
+    if r.returncode in (124, 137):
+        raise SshDown("한강 명령 %ds 시간 제한: %s" % (cfg["remote_timeout_s"], " ".join(args)))
     if r.returncode == 255:
         raise SshDown("ssh 실패(소켓이 끊겼으면 jun에서 사람이 다시 로그인: ssh hangang): " + r.stderr.strip()[-200:])
     if r.returncode:
@@ -280,7 +283,8 @@ def render(st, stale=None):
         lines.append("칸%d %s — %s, 구간 %s%s, sacct %.1f GPU-h" % (ln["id"], who, job, ln["segment"] or "-",
                                                                 " HOLD" if ln["hold"] else "", sa.get("lane%d" % ln["id"], 0.0)))
         for g in sorted(ln["slots"]):
-            lines.append("    GPU%s: %s" % (g, ", ".join(ln["slots"][g])))
+            label = g if "/GPU" in g else "GPU%s" % g
+            lines.append("    %s: %s" % (label, ", ".join(ln["slots"][g]) or "비어 있음"))
     lines.append("")
     for p, v in st["projects"].items():
         c = ", ".join("%s %d" % kv for kv in sorted(v["counts"].items())) or "run 없음"
@@ -310,7 +314,7 @@ def keeper_log(cfg, msg):
 def keeper_round(cfg):
     try:
         out = remote_json(cfg, ["tick"])
-    except SshDown as ex:
+    except (SshDown, SystemExit) as ex:
         keeper_log(cfg, "ssh 실패: %s" % ex)
         return False
     save_cache(cfg, out["status"])
@@ -323,8 +327,13 @@ def keeper_round(cfg):
     return True
 
 
+def keeper_delay(cfg, failures):
+    return min(600, cfg["keeper_every_s"] * 2 ** min(failures, 10))
+
+
 def cmd_keep(cfg, a):
     deployed = False
+    failures = 0
     last_collect = L.read_json(os.path.join(cfg["state_dir"], "last_collect.json"), {}).get("date")
     keeper_log(cfg, "keeper 시작 pid %d" % os.getpid())
     while True:
@@ -335,6 +344,7 @@ def cmd_keep(cfg, a):
             except SshDown as ex:
                 keeper_log(cfg, "deploy 실패: %s" % ex)
         ok = deployed and keeper_round(cfg)
+        round_ok = ok
         today = datetime.date.today().isoformat()
         if ok and datetime.datetime.now().hour >= cfg["collect_hour"] and last_collect != today:
             try:
@@ -342,11 +352,13 @@ def cmd_keep(cfg, a):
                 last_collect = today
                 L.write_json(os.path.join(cfg["state_dir"], "last_collect.json"), {"date": today, "items": n})
                 keeper_log(cfg, "collect %d건" % n)
-            except SshDown as ex:
+            except (SshDown, SystemExit) as ex:
                 keeper_log(cfg, "collect 실패: %s" % ex)
+                round_ok = False
         if a.once:
-            return 0 if ok else 1
-        time.sleep(cfg["keeper_every_s"])
+            return 0 if round_ok else 1
+        failures = 0 if round_ok else failures + 1
+        time.sleep(keeper_delay(cfg, failures))
 
 
 def do_collect(cfg, project, dry):

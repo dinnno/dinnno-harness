@@ -31,6 +31,7 @@ DEFAULTS = {
     "gres": "--gres=gpu:{gpus}",
     "sbatch_extra": [],
     "max_runs_per_gpu": 1,
+    "nodes_per_job": 1,
     "max_jobs": 5,
     "walltime": "24:00:00",
     "stop_margin_s": 1200,
@@ -43,6 +44,7 @@ DEFAULTS = {
     "min_segment_s": 3600,
     "end": "2026-12-31T20:00:00",
     "remote_python": "python3",
+    "remote_timeout_s": 240,
     "dest_ssh": ["ssh", "-o", "BatchMode=yes"],
     "local_host": "jun",
     "state_dir": "~/.dinnno/hangang/lanes",
@@ -114,6 +116,13 @@ def slots_per_node(cfg, lane=None):
     return cfg["gpus_per_node"] * runs_per_gpu(cfg, lane)
 
 
+def nodes_per_job(cfg, lane=None):
+    n = (lane or {}).get("nodes_per_job", cfg["nodes_per_job"])
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise SystemExit("nodes_per_job은 1 이상의 정수")
+    return n
+
+
 # ---------------------------------------------------------------- 파일
 
 def read_json(path, default=None):
@@ -127,7 +136,7 @@ def read_json(path, default=None):
 def write_json(path, obj):
     d = os.path.dirname(path)
     if not os.path.isdir(d):
-        os.makedirs(d)
+        os.makedirs(d, exist_ok=True)
     tmp = "%s.tmp%d" % (path, os.getpid())
     with open(tmp, "w") as f:
         json.dump(obj, f, indent=1, ensure_ascii=False)
@@ -140,6 +149,12 @@ def run_dir(root, proj, name):
 
 def lane_dir(root, lid):
     return os.path.join(root, "lanes", str(lid))
+
+
+def lane_states(root, lid):
+    d = lane_dir(root, lid)
+    paths = [os.path.join(d, "state.json")] + sorted(glob.glob(os.path.join(d, "state-node*.json")))
+    return [s for s in (read_json(p) for p in paths) if s]
 
 
 def event(root, lid, **kv):
@@ -196,7 +211,7 @@ def claim(root, proj, fname, who):
     """줄 표를 원자적으로 가져온다(rename). 다른 칸이 먼저 가져갔으면 False."""
     d = os.path.join(root, "queue", ".claimed")
     if not os.path.isdir(d):
-        os.makedirs(d)
+        os.makedirs(d, exist_ok=True)
     dst = os.path.join(d, "%s--%s--%s" % (proj, fname, who))
     try:
         os.rename(os.path.join(root, "queue", proj, fname), dst)
@@ -215,6 +230,7 @@ def drop_ticket(root, proj, name):
 
 def requeue(root, proj, name, state, prio, why, lid=None):
     state.update(status="queued", lane=None, job_id=None, gpu=None, pgid=None, token=None)
+    state.pop("node", None)
     state.setdefault("history", []).append([round(time.time()), "requeue", why])
     save_state(root, proj, name, state)
     enqueue(root, proj, name, prio)
@@ -379,11 +395,15 @@ def sbatch_argv(cfg, lid, segment, dependency=None):
     if t < cfg["min_segment_s"] or t <= cfg["stop_margin_s"]:
         return None
     root = cfg["root"]
+    nodes = nodes_per_job(cfg, lane_cfg(cfg, lid))
     argv = ["sbatch", "-J", "lane%d" % lid, "-p", cfg["partition"], "--comment=" + cfg["comment"],
             "--time=" + s_to_hms(t), "--signal=B:USR1@%d" % cfg["stop_margin_s"],
             cfg["gres"].format(gpus=cfg["gpus_per_node"]),
             "-o", os.path.join(root, "logs", "lane%d-%%j.out" % lid),
             "--export=ALL,LANES_ROOT=%s,LANE_SEGMENT=%d,LANE_TIME_S=%d" % (root, segment, t)]
+    if nodes > 1:
+        argv[-1] += ",LANE_NODES=%d,LANE_STOP_MARGIN_S=%d" % (nodes, cfg["stop_margin_s"])
+        argv += ["-N", str(nodes), "--exclusive"]
     argv += cfg["sbatch_extra"]
     if dependency:
         argv.append("--dependency=afterany:%s" % dependency)
@@ -446,7 +466,7 @@ def plan_submissions(cfg, jobs):
             by_name.setdefault(j["name"], []).append(j)
     idle = []
     for lane in cfg["lanes"]:
-        cap = slots_per_node(cfg, lane)
+        cap = slots_per_node(cfg, lane) * nodes_per_job(cfg, lane)
         js = by_name.get("lane%d" % lane["id"], [])
         if any(j["state"] == "PENDING" for j in js):
             for p in [lane["owner"]] + lane["lend_to"]:
@@ -462,7 +482,7 @@ def plan_submissions(cfg, jobs):
             continue
         for p in [lane["owner"]] + lane["lend_to"]:
             if demand.get(p, 0) > 0:
-                demand[p] = max(0, demand[p] - cap)
+                demand[p] = max(0, demand[p] - slots_per_node(cfg, lane) * nodes_per_job(cfg, lane))
                 out.append((lane["id"], p))
                 break
     return out
@@ -478,16 +498,31 @@ def status(cfg, jobs=None, with_sacct=True):
     runs = all_runs(root)
     lanes = []
     for lane in cfg["lanes"]:
-        st = read_json(os.path.join(lane_dir(root, lane["id"]), "state.json"), {}) or {}
+        states = lane_states(root, lane["id"])
+        st = max(states, key=lambda s: s.get("updated", 0)) if states else {}
         js = [j for j in jobs if j["name"] == "lane%d" % lane["id"]]
         live = [j for j in js if j["state"] in LIVE]
-        slots = st.get("slots", {}) if any(j["state"] == "RUNNING" and j["id"] == str(st.get("job_id")) for j in live) else {}
+        running_ids = set(j["id"] for j in live if j["state"] == "RUNNING")
+        node_states = []
+        for ns in states:
+            if "rank" in ns and str(ns.get("job_id")) in running_ids:
+                node_states.append(ns)
+        if node_states:
+            slots = {"%s/GPU%s" % (ns["node"], g): ns.get("slots", {}).get(g, [])
+                     for ns in node_states for g in ns.get("gpus", [])}
+            st = node_states[0]
+        else:
+            slots = st.get("slots", {}) if str(st.get("job_id")) in running_ids else {}
         tenants = sorted({r.split("/")[0] for rs in slots.values() for r in rs})
-        lanes.append({"id": lane["id"], "owner": lane["owner"], "lend_to": lane["lend_to"],
+        lane_status = {"id": lane["id"], "owner": lane["owner"], "lend_to": lane["lend_to"],
                       "jobs": live, "segment": st.get("segment"), "slots": slots,
                       "borrowers": [t for t in tenants if t != lane["owner"]],
                       "hold": os.path.exists(os.path.join(lane_dir(root, lane["id"]), "HOLD")),
-                      "last": st.get("status")})
+                      "last": st.get("status")}
+        if node_states:
+            lane_status["nodes"] = [{"node": ns["node"], "rank": ns["rank"], "status": ns["status"],
+                                    "gpus": ns["gpus"], "slots": ns["slots"]} for ns in node_states]
+        lanes.append(lane_status)
     projects = {}
     for p in cfg["projects"]:
         mine = [s for q, _, _, s in runs if q == p]
@@ -499,6 +534,7 @@ def status(cfg, jobs=None, with_sacct=True):
     return {"now": round(time.time()), "lanes": lanes, "projects": projects,
             "sacct_gpu_hours": sacct_usage(cfg) if with_sacct else None,
             "runs": [{"project": p, "name": n, "status": s["status"], "lane": s.get("lane"), "gpu": s.get("gpu"),
+                      "node": s.get("node"),
                       "attempts": s.get("attempts", 0), "segments": s.get("segments", 0),
                       "gpu_hours": round(s.get("gpu_hours", 0.0), 3), "gpu_mem_gb": e["gpu_mem_gb"],
                       "ram_gb": e["ram_gb"], "hours": e.get("hours"), "out": out_path(e)}
@@ -541,4 +577,5 @@ def collect_plan(cfg):
 def remote_cmd(cfg, args):
     """jun에서 한강 쪽 lanectl을 부르는 ssh argv."""
     return cfg["ssh"] + [" ".join(shlex.quote(a) for a in
-                                  [cfg["remote_python"], os.path.join(cfg["root"], "bin", "lanectl.py"), "--here"] + args)]
+                                  ["timeout", "-k", "10", str(cfg["remote_timeout_s"]), cfg["remote_python"],
+                                   os.path.join(cfg["root"], "bin", "lanectl.py"), "--here"] + args)]

@@ -7,7 +7,7 @@
 | `lanectl.py` | CLI. jun에서 부르면 ssh(ControlMaster)로 한강 쪽 사본에 넘긴다 |
 | `lane_runner.py` | 칸 job 한 구간: 슬롯 채우기, 산출물로 끝 판정, 구간 끝 저장·재제출 |
 | `lanelib.py` | 공용: 설정, 줄·상태 파일, 프로세스 추적, Slurm 호출, 회수 목록 |
-| `lane.sbatch` | 얇은 배치 스크립트(`exec python3 lane_runner.py`) |
+| `lane.sbatch` | 단일 노드는 runner를 exec, 멀티노드는 srun으로 노드마다 runner 하나 실행 |
 | `config.example.json` | 설정 틀. `lanectl init`이 `~/.dinnno/hangang/lanes/config.json`으로 복사 |
 | `tests/` | 가짜 Slurm·ssh로 하는 모의 운영: `python3 -m unittest discover -s hangang/lanes/tests -v` |
 
@@ -56,6 +56,9 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 
 - 칸 소유와 빌려주기는 설정의 `lanes`(`owner`, `lend_to`). 슬롯이 빌 때마다 주인 줄을 먼저 보고, 비었을 때만 `lend_to` 순서로 빌려준다. 빌린 run은 구간 끝에 자기 프로젝트 줄 앞으로 돌아가므로, 주인 run이 들어오면 늦어도 다음 구간 경계에서 칸이 주인에게 돌아간다.
 - 한 GPU에 싣는 run 수는 전역 `max_runs_per_gpu`, 칸마다 다르게 하려면 그 칸에 `"max_runs_per_gpu": N`. 어느 쪽이든 run이 신고한 `gpu_mem_gb` 합이 카드를, `ram_gb` 합이 노드를 넘으면 싣지 않는다. 바뀐 값은 다음 칸 job부터 먹는다(job은 시작할 때 설정을 읽는다).
+- 전역 `nodes_per_job`은 기본 1이고 칸마다 덮어쓸 수 있다. 2 이상이면 한강 필수 조건인 `sbatch -N k --exclusive`로 노드를 받고 `srun`이 노드마다 runner 하나를 띄운다. 각 runner는 자기 노드의 GPU와 RAM 안에서 줄을 나눠 가져간다. `status`의 GPU 슬롯은 노드 이름을 함께 표시한다. 배치 셸이 모든 runner 종료 뒤 한 번만 다음 구간을 제출한다. 이미 실행 중인 단일노드 job은 그대로 끝나고 다음 job부터 새 노드 수를 쓴다.
+- 멀티노드에서 줄이 비고 모든 노드에 실행 중인 run이 없으면 `idle_exit_s` 뒤 runner들이 종료한다. 다른 노드가 학습 중이면 빈 노드의 runner는 새 run을 받을 수 있게 기다린다. Slurm은 job 중 노드 일부를 반환하지 못하므로 전체 유휴일 때 job을 끝내 할당을 돌려준다.
 - jun에서 `lanectl keep`을 하나 띄워 둔다(코드·설정 올리기, 2분마다 tick, 매일 `collect_hour`시에 회수). 칸은 스스로 재제출하므로 ssh 소켓이 끊겨도 돈다. 재제출이 한도에 막히거나 job이 죽으면 keeper가 다음 tick에 다시 낸다.
+- 원격 `lanectl --here` 명령은 `remote_timeout_s`(기본 240초)에 종료를 요청하고 10초 뒤 강제 종료한다. 로컬 SSH는 60초 더 기다린다. keeper의 tick·회수가 실패하면 다음 접속 간격을 두 배씩 늘려 최대 10분까지 기다리고, 성공하면 `keeper_every_s`로 돌아간다.
 - 설정을 바꾸면 다음 원격 명령 때 한강 사본도 바뀐다(도는 job은 다음 구간부터).
 - `lanectl hold N` / `release N`: 칸 재제출을 막는다/푼다.

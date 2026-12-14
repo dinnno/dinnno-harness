@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""모의 운영용 가짜 Slurm: sbatch / squeue / sacct / scancel (argv[0] 이름으로 갈린다).
+"""모의 운영용 가짜 Slurm: sbatch / srun / squeue / sacct / scancel (argv[0] 이름으로 갈린다).
 
 상태는 $FAKESLURM_DIR/jobs.json. sbatch는 job마다 감독 프로세스를 띄워
   의존(afterany) 대기 → RUNNING → 배치 스크립트 실행 → (시간−신호초)에 배치 셸에만 USR1(B:) → 시간 끝에 그룹 SIGKILL(TIMEOUT)
@@ -56,7 +56,7 @@ def fmt(s):
 
 def sbatch(args):
     o = {"name": "sbatch", "time": 3600, "signal": None, "out": "slurm-%j.out", "export": {}, "dep": None,
-         "comment": None, "gpus": 1}
+         "comment": None, "gpus": 1, "nodes": 1, "exclusive": False}
     i = 0
     while i < len(args) and args[i].startswith("-"):
         a = args[i]
@@ -64,11 +64,15 @@ def sbatch(args):
         if k in ("-c", "--cpus-per-task", "--mem", "-n", "--ntasks", "--mem-per-cpu"):
             sys.stderr.write("sbatch: error: 한강 규칙 위반 — 단일 노드 GPU 잡에 %s 금지\n" % k)
             return 1
-        if not v and k in ("-J", "-p", "-o", "-A"):
+        if not v and k in ("-J", "-p", "-o", "-A", "-N"):
             i += 1
             v = args[i]
         if k == "-J":
             o["name"] = v
+        elif k == "-N":
+            o["nodes"] = int(v)
+        elif k == "--exclusive":
+            o["exclusive"] = True
         elif k == "-o":
             o["out"] = v
         elif k == "--time":
@@ -88,6 +92,9 @@ def sbatch(args):
         i += 1
     if not o["comment"]:
         sys.stderr.write("sbatch: error: --comment 필수(한강)\n")
+        return 1
+    if o["nodes"] > 1 and not o["exclusive"]:
+        sys.stderr.write("sbatch: error: multi-node jobs require --exclusive\n")
         return 1
     script, sargs = args[i], args[i + 1:]
     limit = int(os.environ.get("FAKESLURM_MAX_SUBMIT", "5"))
@@ -123,7 +130,7 @@ def supervise(jid):
         time.sleep(0.2)
     env = dict(os.environ)
     env.update(j["export"])
-    env.update(SLURM_JOB_ID=jid, SLURM_JOB_NAME=j["name"],
+    env.update(SLURM_JOB_ID=jid, SLURM_JOB_NAME=j["name"], SLURM_JOB_NUM_NODES=str(j["nodes"]),
                CUDA_VISIBLE_DEVICES=",".join(str(g) for g in range(j["gpus"])))
     out = j["out"].replace("%j", jid).replace("%x", j["name"])
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
@@ -178,7 +185,7 @@ def squeue(args):
         used = now - j["start"] if j["start"] else 0
         line = o["-o"]
         for k, v in (("%i", j["id"]), ("%j", j["name"]), ("%T", j["state"]), ("%M", fmt(used)),
-                     ("%l", fmt(j["time"])), ("%b", "gres/gpu:%d" % j["gpus"])):
+                     ("%l", fmt(j["time"])), ("%b", "gres/gpu:%d" % (j["nodes"] * j["gpus"]))):
             line = line.replace(k, v)
         print(line)
     return 0
@@ -190,8 +197,27 @@ def sacct(_args):
         if not j["start"]:
             continue
         el = (j["end"] or now) - j["start"]
-        print("|".join([j["id"], j["name"], fmt(el), "billing=1,gres/gpu=%d" % j["gpus"], j["state"]]))
+        print("|".join([j["id"], j["name"], fmt(el), "billing=1,gres/gpu=%d" % (j["nodes"] * j["gpus"]), j["state"]]))
     return 0
+
+
+def srun(args):
+    opts = {}
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        k, _, v = args[i].partition("=")
+        opts[k] = v
+        i += 1
+    nodes = int(opts.get("--nodes", "1"))
+    tasks = int(opts.get("--ntasks", "1"))
+    if tasks != nodes or int(opts.get("--ntasks-per-node", "1")) != 1:
+        sys.stderr.write("fake srun: 노드당 runner 1개 필요\n")
+        return 1
+    children = []
+    for rank in range(nodes):
+        env = dict(os.environ, SLURM_PROCID=str(rank), SLURMD_NODENAME="simnode%d" % rank)
+        children.append(subprocess.Popen(args[i:], env=env))
+    return max(p.wait() for p in children)
 
 
 def scancel(args):
@@ -204,7 +230,7 @@ def main():
     tool = os.path.basename(sys.argv[0])
     if len(sys.argv) > 1 and sys.argv[1] == "_supervise":
         return supervise(sys.argv[2]) or 0
-    return {"sbatch": sbatch, "squeue": squeue, "sacct": sacct, "scancel": scancel}[tool](sys.argv[1:])
+    return {"sbatch": sbatch, "srun": srun, "squeue": squeue, "sacct": sacct, "scancel": scancel}[tool](sys.argv[1:])
 
 
 if __name__ == "__main__":

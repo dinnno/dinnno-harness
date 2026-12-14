@@ -15,6 +15,7 @@ run 끝 판정은 프로세스 종료가 아니라 산출물이다(Isaac Kit이 
 """
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -40,10 +41,15 @@ class Runner(object):
         self.cfg, self.lid, self.root = cfg, lid, cfg["root"]
         self.lane = L.lane_cfg(cfg, lid)
         self.job = os.environ.get("SLURM_JOB_ID", "local")
+        # 기존 job에는 LANE_NODES가 없다. 배포 중 설정이 바뀌어도 단일 노드로 끝낸다.
+        self.nodes = int(os.environ.get("LANE_NODES", "1"))
+        self.rank = int(os.environ.get("SLURM_PROCID", "0")) if self.nodes > 1 else 0
+        self.node = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
         self.segment = int(os.environ.get("LANE_SEGMENT", "1"))
         self.t0 = time.time()
         span = int(os.environ.get("LANE_TIME_S") or L.hms_to_s(cfg["walltime"]))
-        self.deadline = self.t0 + span - cfg["stop_margin_s"]
+        self.deadline = float(os.environ.get("LANE_DEADLINE_EPOCH") or
+                              self.t0 + span - cfg["stop_margin_s"])
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
         self.gpus = cvd.split(",") if cvd else [str(i) for i in range(cfg["gpus_per_node"])]
         self.runs = []
@@ -55,6 +61,9 @@ class Runner(object):
         print("[lane%d %s] %s" % (self.lid, time.strftime("%F %T"), msg), flush=True)
 
     def ev(self, **kv):
+        if self.nodes > 1:
+            kv["node"] = self.node
+            kv["rank"] = self.rank
         L.event(self.root, self.lid, job=self.job, segment=self.segment, **kv)
 
     # ------------------------------------------------------------ 시작
@@ -71,7 +80,7 @@ class Runner(object):
             self.ev(ev="duplicate_exit", other=dup[0]["id"])
             return False
         live = set(j["id"] for j in jobs if j["state"] in L.LIVE)
-        n = L.sweep_orphans(self.cfg, live)
+        n = L.sweep_orphans(self.cfg, live) if self.rank == 0 else 0
         if n:
             self.log("고아 run %d개를 이어받기로 되돌림" % n)
         return True
@@ -104,7 +113,10 @@ class Runner(object):
                 if e is None or s is None:
                     continue
                 g = self.place(e)
-                if g is None or not L.claim(self.root, proj, fname, "lane%d-%s" % (self.lid, self.job)):
+                who = "lane%d-%s" % (self.lid, self.job)
+                if self.nodes > 1:
+                    who += "-node%d" % self.rank
+                if g is None or not L.claim(self.root, proj, fname, who):
                     continue
                 self.launch(Run(proj, name, e, s, g))
                 started = True
@@ -135,17 +147,27 @@ class Runner(object):
         s.update(status="running", lane=self.lid, job_id=self.job, gpu=r.gpu, segments=s["segments"] + 1,
                  launches=s["launches"] + 1, started=round(time.time()),
                  token="%d-%s-%s-%d-%s" % (self.lid, self.job, r.name, s["launches"] + 1, os.urandom(4).hex()))
+        if self.nodes > 1:
+            s["node"] = self.node
         rd = L.run_dir(self.root, r.proj, r.name)
         logf = open(os.path.join(rd, "run.log"), "a")
-        logf.write("\n===== %s lane%d job %s gpu %s launch=%s =====\n" % (time.strftime("%F %T"), self.lid, self.job, r.gpu, launch))
+        if self.nodes > 1:
+            logf.write("\n===== %s lane%d job %s node %s gpu %s launch=%s =====\n" %
+                       (time.strftime("%F %T"), self.lid, self.job, self.node, r.gpu, launch))
+        else:
+            logf.write("\n===== %s lane%d job %s gpu %s launch=%s =====\n" %
+                       (time.strftime("%F %T"), self.lid, self.job, r.gpu, launch))
         logf.flush()
         if not os.path.isdir(r.e["cwd"]):
-            os.makedirs(r.e["cwd"])
+            os.makedirs(r.e["cwd"], exist_ok=True)
         r.popen = subprocess.Popen(["bash", "-c", cmd], cwd=r.e["cwd"], env=self.env_for(r, launch),
                                    stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         logf.close()
         s["pgid"] = r.popen.pid
-        s.setdefault("history", []).append([round(time.time()), "launch", "%s lane%d job %s gpu %s" % (launch, self.lid, self.job, r.gpu)])
+        where = "%s lane%d job %s gpu %s" % (launch, self.lid, self.job, r.gpu)
+        if self.nodes > 1:
+            where += " node %s" % self.node
+        s.setdefault("history", []).append([round(time.time()), "launch", where])
         L.save_state(self.root, r.proj, r.name, s)
         now = time.time()
         r.next_check = now + self.cfg["check_every_s"]
@@ -267,17 +289,36 @@ class Runner(object):
         slots = {}
         for r in self.runs:
             slots.setdefault(r.gpu, []).append(r.key)
-        L.write_json(os.path.join(L.lane_dir(self.root, self.lid), "state.json"),
-                     {"lane": self.lid, "owner": self.lane["owner"], "job_id": self.job, "segment": self.segment,
-                      "started": round(self.t0), "deadline": round(self.deadline), "status": status,
-                      "slots": slots, "gpus": self.gpus, "updated": round(time.time())})
+        state = {"lane": self.lid, "owner": self.lane["owner"], "job_id": self.job, "segment": self.segment,
+                 "started": round(self.t0), "deadline": round(self.deadline), "status": status,
+                 "slots": slots, "gpus": self.gpus, "updated": round(time.time())}
+        path = "state.json"
+        if self.nodes > 1:
+            state.update(node=self.node, rank=self.rank)
+            path = "state-node%d.json" % self.rank
+        L.write_json(os.path.join(L.lane_dir(self.root, self.lid), path), state)
 
     def has_work(self):
         return any(L.tickets(self.root, p) for p in [self.lane["owner"]] + self.lane["lend_to"])
 
+    def other_busy(self):
+        if self.nodes == 1:
+            return False
+        ld = L.lane_dir(self.root, self.lid)
+        for rank in range(self.nodes):
+            if rank == self.rank:
+                continue
+            st = L.read_json(os.path.join(ld, "state-node%d.json" % rank), {}) or {}
+            if (str(st.get("job_id")) == self.job and st.get("slots") and
+                    time.time() - st.get("updated", 0) < max(30, 3 * self.cfg["tick_s"])):
+                return True
+        return False
+
     def run(self):
         signal.signal(signal.SIGUSR1, self.on_signal)
         signal.signal(signal.SIGTERM, self.on_signal)
+        if self.nodes > 1:
+            self.log("runner node %s rank %d startup" % (self.node, self.rank))
         if not self.startup():
             return 0
         self.ev(ev="segment_start", gpus=self.gpus, deadline=round(self.deadline))
@@ -311,7 +352,7 @@ class Runner(object):
                     self.idle_since = None
                 elif self.idle_since is None:
                     self.idle_since = now
-                elif now - self.idle_since >= self.cfg["idle_exit_s"]:
+                elif now - self.idle_since >= self.cfg["idle_exit_s"] and not self.other_busy():
                     self.stop_reason = "idle"
             self.write_lane("stopping" if self.stop_reason else "running")
             if self.stop_reason and not self.runs:
@@ -320,6 +361,10 @@ class Runner(object):
         return self.end()
 
     def end(self):
+        if self.nodes > 1:
+            self.write_lane("ended:%s" % self.stop_reason)
+            self.ev(ev="segment_end", why=self.stop_reason, resubmit="batch finalizer")
+            return 0
         again = self.stop_reason != "SIGTERM" and (self.requeued > 0 or self.has_work())
         msg = "할 일 없음"
         if again:
@@ -336,6 +381,14 @@ def main():
     root = os.environ.get("LANES_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cfg = L.load_config(os.path.join(root, "config.json"))
     cfg["root"] = root
+    if len(sys.argv) > 2 and sys.argv[2] == "--finalize":
+        # srun의 모든 노드 runner가 끝난 뒤 배치 셸에서 단 한 번 실행한다.
+        if any(L.tickets(root, p) for p in [L.lane_cfg(cfg, lid)["owner"]] + L.lane_cfg(cfg, lid)["lend_to"]):
+            ok, msg = L.submit_lane(cfg, lid, int(os.environ.get("LANE_SEGMENT", "1")) + 1,
+                                    dependency=os.environ.get("SLURM_JOB_ID"))
+            L.event(root, lid, ev="resubmit", job=os.environ.get("SLURM_JOB_ID"), ok=ok, msg=msg)
+            print("[lane%d] 재제출 %s: %s" % (lid, "성공" if ok else "실패", msg), flush=True)
+        return
     sys.exit(Runner(cfg, lid).run())
 
 
