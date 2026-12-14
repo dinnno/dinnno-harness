@@ -157,28 +157,24 @@
    "ssh": "hangang",
    "hostname": "glogin03",
    "kind": "slurm",
-   "until": "2026-11-22",
+   "until": "2026-12-31",
    "gpus": [
     {
      "model": "GH200",
-     "mem": 144,
-     "count": 2
+     "mem": 96,
+     "count": 4
     }
    ],
    "workspace": [
-    "/scratch/t524a03/workspace"
+    "/appsdata/x3941a03"
    ],
    "data_root": [
-    "/scratch/t524a03/workspace/touch4d/dataset",
-    "/scratch/t524a03/workspace/touch4d/hf",
-    "/scratch/t524a03/workspace/touch4d/weights",
-    "/scratch/t524a03/datasets"
+    "/appsdata/x3941a03/shared/datasets"
    ],
    "env_root": [
-    "/home01/t524a03/miniforge3/envs",
-    "/scratch/t524a03/workspace/touch4d/envs"
+    "/appsdata/x3941a03"
    ],
-   "notes": "2026-11-22 사용 종료라 새 프로젝트는 쓰지 않는다. 레포·데이터는 /scratch/t524a03/workspace, 홈 /home01/t524a03은 작게 쓴다. /home01·/scratch는 공용 파일시스템이라 df 수치는 계정 사용량이 아니다. Slurm(sbatch), 노드당 GH200 2장, python3은 3.6"
+   "notes": "계정 x3941a03(ra0015, 혁신지원 natStr), 2026-12-14 발급, 12-31까지. 세 프로젝트(AnyDex·haptic-play·WrenchPlay)가 차선 도구(lanectl)로 같이 쓴다, 직접 sbatch 금지. 작업 디렉토리는 /appsdata/x3941a03(15일 자동 삭제 없음), /scratch는 15일 미접근 파일 자동 삭제. 제출은 /scratch/$USER·/appsdata/$USER 아래에서만, --comment 필수. GH200 4장/노드, 카드당 HBM 96G, 노드 LPDDR 480G, 동시 job 5. 업로드는 hangang-dm. 옛 베타 계정 t524a03은 11-22 종료"
   }
  ]
 }

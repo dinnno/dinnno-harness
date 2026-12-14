@@ -18,7 +18,7 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 ```json
 {
   "name": "xhand_s0",
-  "cwd": "/scratch/<ID>/AnyDexRetarget",
+  "cwd": "/appsdata/<ID>/AnyDexRetarget",
   "cmd": "bash scripts/hg_train.sh configs/v44_xhand_sdf_200_rb30gpu_s0.yaml",
   "resume_cmd": "bash scripts/hg_resume.sh configs/v44_xhand_sdf_200_rb30gpu_s0.yaml",
   "out": "runs/v44_xhand_s0",
@@ -55,6 +55,7 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 ## 운영(wrapper)
 
 - 칸 소유와 빌려주기는 설정의 `lanes`(`owner`, `lend_to`). 슬롯이 빌 때마다 주인 줄을 먼저 보고, 비었을 때만 `lend_to` 순서로 빌려준다. 빌린 run은 구간 끝에 자기 프로젝트 줄 앞으로 돌아가므로, 주인 run이 들어오면 늦어도 다음 구간 경계에서 칸이 주인에게 돌아간다.
+- 한 GPU에 싣는 run 수는 전역 `max_runs_per_gpu`, 칸마다 다르게 하려면 그 칸에 `"max_runs_per_gpu": N`. 어느 쪽이든 run이 신고한 `gpu_mem_gb` 합이 카드를, `ram_gb` 합이 노드를 넘으면 싣지 않는다. 바뀐 값은 다음 칸 job부터 먹는다(job은 시작할 때 설정을 읽는다).
 - jun에서 `lanectl keep`을 하나 띄워 둔다(코드·설정 올리기, 2분마다 tick, 매일 `collect_hour`시에 회수). 칸은 스스로 재제출하므로 ssh 소켓이 끊겨도 돈다. 재제출이 한도에 막히거나 job이 죽으면 keeper가 다음 tick에 다시 낸다.
 - 설정을 바꾸면 다음 원격 명령 때 한강 사본도 바뀐다(도는 job은 다음 구간부터).
 - `lanectl hold N` / `release N`: 칸 재제출을 막는다/푼다.

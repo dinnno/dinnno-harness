@@ -89,7 +89,7 @@ class Runner(object):
         best = None
         for g in self.gpus:
             n, mem = self.load_on(g)
-            if n >= self.cfg["max_runs_per_gpu"] or mem + e["gpu_mem_gb"] > self.cfg["gpu_mem_gb"]:
+            if n >= L.runs_per_gpu(self.cfg, self.lane) or mem + e["gpu_mem_gb"] > self.cfg["gpu_mem_gb"]:
                 continue
             key = (n, mem)
             if best is None or key < best[0]:

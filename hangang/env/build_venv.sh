@@ -32,24 +32,32 @@ LOG=${LOG:-$SHARED/logs/build_venv_${PROJ}_$ARCH.log}
 mkdir -p "$(dirname "$LOG")"
 exec > >(tee -a "$LOG") 2>&1
 echo "[build_venv] $(date -Is) $PROJ $ARCH SIF=$SIF VENV=$VENV"
+export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+export TMPDIR=${TMPDIR:-/tmp}
+stage() { echo "[build_venv] $(date -Is) $*"; }
 
 "${A[@]}" bash -c "$KITPY --version"
+stage "create venv"
 [ -f "$VENV/pyvenv.cfg" ] || "${A[@]}" "$KITPY" -m venv --without-pip "$VENV"
 PIP=("${A[@]}" "$VENV/bin/python" -m pip)
 OFF=(--no-index --find-links "$WHEELS" --no-deps)
 # SIF 안 Isaac python에는 ensurepip가 없다(prime2 12-09 실측). 휠 묶음의 pip 휠을 그대로 실행해 pip를 깐다.
-if ! "${A[@]}" "$VENV/bin/python" -c "import pip" 2>/dev/null; then
+if ! "${PIP[@]}" --version >/dev/null 2>&1; then
+    stage "bootstrap pip"
     PIPWHL=$(ls "$WHEELS"/pip-*.whl | head -1)
-    "${A[@]}" "$VENV/bin/python" "$PIPWHL/pip" install -q "${OFF[@]}" "$PIPWHL"
+    "${A[@]}" "$VENV/bin/python" "$PIPWHL/pip" install -q --no-compile "${OFF[@]}" --force-reinstall "$PIPWHL"
 fi
-"${PIP[@]}" install -q "${OFF[@]}" -r "$HERE/reqs/tools.txt"
+stage "install tools"
+"${PIP[@]}" install -q --no-compile "${OFF[@]}" -r "$HERE/reqs/tools.txt"
 # flatdict 4.0.1은 sdist이고 setup이 pkg_resources를 부른다(FDR setup.sh와 같은 순서).
 FLAT=$(grep -m1 '^flatdict==' "$REQ" || true)
-[ -n "$FLAT" ] && "${PIP[@]}" install -q "${OFF[@]}" --no-build-isolation "$FLAT"
-"${PIP[@]}" install "${OFF[@]}" --no-build-isolation -r "$REQ"
+[ -n "$FLAT" ] && { stage "install flatdict"; "${PIP[@]}" install -q --no-compile "${OFF[@]}" --no-build-isolation "$FLAT"; }
+stage "install requirements"
+"${PIP[@]}" install --no-compile "${OFF[@]}" --no-build-isolation -r "$REQ"
 # editable은 격리 빌드로 깐다: 백엔드(hatchling·setuptools)와 그 의존을 휠 폴더에서 임시 환경에 받는다(--no-index).
 # venv의 packaging 23.0으로는 hatchling 1.33이 돌지 않아 --no-build-isolation을 쓰지 않는다.
-EDIT=(install -q --no-index --find-links "$WHEELS" --no-deps -e)
+EDIT=(install -q --no-compile --no-index --find-links "$WHEELS" --no-deps -e)
+stage "install editable packages"
 case $PROJ in
   anydex)
     "${PIP[@]}" "${EDIT[@]}" "$CODE/libs/FlashDexRetarget/third_party/rsl_rl_flashsac"
@@ -58,6 +66,7 @@ case $PROJ in
     "${PIP[@]}" "${EDIT[@]}" "$CODE"
     "${PIP[@]}" "${EDIT[@]}" "$CODE/rl_games" ;;
 esac
+stage "verify packages and CUDA"
 "${A[@]}" env OMNI_KIT_ACCEPT_EULA=YES "$VENV/bin/python" - <<'PY'
 import importlib.metadata as md, platform, torch
 print("[build_venv]", platform.machine(), "torch", torch.__version__, "cuda", torch.cuda.is_available(),

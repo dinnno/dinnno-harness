@@ -8,7 +8,12 @@ set -euo pipefail
 VARIANT=${1:?default | icdbind}; VENV=${2:?venv}; shift 2
 HERE=$(cd "$(dirname "$0")" && pwd)
 ARCH=$(uname -m)
-APT=$(command -v apptainer || command -v singularity)
+# sbatch·차선 job 셸은 module load 전이라 PATH에 apptainer가 없을 수 있다(12-14 칸5 job 1357071에서 run 5개가
+# 메시지 없이 rc 1). module을 먼저 시도하고, 안 되면 한강 설치 경로를 본다. 끝내 없으면 이유를 찍고 끝낸다.
+command -v apptainer >/dev/null 2>&1 || { type module >/dev/null 2>&1 || source /etc/profile.d/modules.sh 2>/dev/null || true
+    module load apptainer >/dev/null 2>&1 || true; }
+APT=$(command -v apptainer || command -v singularity || ls /apps/common/apptainer/*/"$(uname -m)"/bin/apptainer 2>/dev/null | sort -V | tail -1 || true)
+[ -n "$APT" ] || { echo "[cexec] apptainer를 찾지 못함(PATH·module·/apps/common/apptainer)" >&2; exit 127; }
 binds="$HERE,$(dirname "$VENV")${BINDS:+,$BINDS}"
 envs=(--env OMNI_KIT_ACCEPT_EULA=YES --env PYTHONDONTWRITEBYTECODE=1 --env "PYTHONPATH=$HERE${PYTHONPATH:+:$PYTHONPATH}")
 if [ "$VARIANT" = icdbind ]; then

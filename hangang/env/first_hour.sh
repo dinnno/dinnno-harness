@@ -9,23 +9,25 @@
 #
 # node 단계: 1 GPU·드라이버 → 2 호스트 Vulkan ICD → 3 컨테이너 안 Vulkan(--nv) → 4 프로젝트별 torch CUDA
 #            → 5 프로젝트별 physx_probe(default→norender→novulkan→icdbind) → 6 프로젝트별 학습 1스텝 smoke(smokes.sh)
-# 한강 Slurm 규칙(Touch4D 10월 실측): 큐 natStr, /scratch/$USER 아래에서만 제출, --comment 필수,
+# 한강 Slurm 규칙(Touch4D 10월 실측 + 12-14 지침서): 큐 natStr(혁신지원, GH200 4장/노드, 카드당 HBM 96G), /scratch/$USER·/appsdata/$USER 아래에서만 제출, --comment 필수,
 #   단일 노드 GPU 잡에 -c/--mem/--ntasks 금지(GPU 수에 비례해 자동 할당), 로그인 노드 GPU는 못 쓴다.
 set -u
 STAGE=${1:?login | node | submit}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ARCH=$(uname -m)
-SHARED=${SHARED:-/scratch/$USER/shared}                      # BOARD §2: $HG/shared
+HG=${HG:-/appsdata/$USER}                                    # 12-13 결정: 입력물·출력은 /appsdata(15일 자동 삭제 없음)
+SHARED=${SHARED:-$HG/shared}                                 # BOARD §2: $HG/shared
 SIF=${SIF:-$SHARED/sif/isaac-sim_5.1.0_$([ "$ARCH" = aarch64 ] && echo arm64 || echo amd64).sif}
 PROJECTS=${PROJECTS:-"anydex haptic-play"}                   # WrenchPlay는 haptic-play 스택(BOARD §4)
 HG_PARTITION=${HG_PARTITION:-natStr}
 HG_COMMENT=${HG_COMMENT:-field=robotics;appl=pytorch}
 OUT=${OUT:-$SHARED/logs/first_hour/$(date +%m%d_%H%M)}
 mkdir -p "$OUT"
+module load apptainer 2>/dev/null   # 한강: apptainer는 module load 해야 PATH에 보인다(12-14 로그인 노드 실측)
 # venv 위치: 프로젝트마다 VENV_<이름>(대문자, - → _)로 덮어쓴다. 기본은 BOARD §2 배치.
 venv_of() { local v="VENV_$(echo "$1" | tr a-z- A-Z_)"; [ -n "${!v:-}" ] && echo "${!v}" && return
-            case $1 in anydex) echo "/scratch/$USER/AnyDexRetarget/venv";; haptic-play) echo "/scratch/$USER/haptic-play/venv";; *) echo "/scratch/$USER/$1/venv";; esac; }
-code_of() { local v="CODE_$(echo "$1" | tr a-z- A-Z_)"; [ -n "${!v:-}" ] && echo "${!v}" || echo "/scratch/$USER/$1/code"; }
+            case $1 in anydex) echo "$HG/AnyDexRetarget/venv";; haptic-play) echo "$HG/haptic-play/venv";; *) echo "$HG/$1/venv";; esac; }
+code_of() { local v="CODE_$(echo "$1" | tr a-z- A-Z_)"; [ -n "${!v:-}" ] && echo "${!v}" || echo "$HG/$1/code"; }
 
 N_PASS=0; N_FAIL=0
 say()  { echo "[first_hour] $*" | tee -a "$OUT/summary.txt"; }
@@ -36,7 +38,7 @@ warn() { say "WARN  $1"; say "      참고: $2"; }
 # 같은 속도로 돈다. 그래서 2·3단계는 WARN만 내고, 판정은 5단계 physx_probe와 6단계 smoke로 한다.
 
 if [ "$STAGE" = submit ]; then
-    case "$PWD" in /scratch/*) ;; *) echo "한강은 /scratch/\$USER 아래에서만 제출된다: cd /scratch/$USER" >&2; exit 2;; esac
+    case "$PWD" in /scratch/*|/appsdata/*) ;; *) echo "한강은 /scratch/\$USER·/appsdata/\$USER 아래에서만 제출된다: cd $HG" >&2; exit 2;; esac
     # -c/--mem 넣지 않는다(단일 노드 GPU 잡 거부 사유). GPU 1장, 1시간.
     sbatch -p "$HG_PARTITION" --gres=gpu:1 -t 01:00:00 -J first_hour --comment="$HG_COMMENT" \
         -o "$OUT/slurm-%j.out" --export=ALL,SHARED="$SHARED",SIF="$SIF",OUT="$OUT",PROJECTS="$PROJECTS" \
@@ -53,12 +55,15 @@ if [ "$STAGE" = login ]; then
     say "module: $(module avail 2>&1 | grep -ioE 'cuda[^ ]*|apptainer[^ ]*|singularity[^ ]*' | sort -u | tr '\n' ' ')"
     sinfo -s 2>&1 | tee "$OUT/sinfo.txt" | head -12
     sacctmgr -nP show assoc user="$USER" format=account,partition,qos,maxwall,maxjobs,maxsubmit 2>&1 | tee "$OUT/assoc.txt"
-    df -h "/scratch/$USER" "$HOME" 2>&1 | tee -a "$OUT/summary.txt"
+    df -h "/scratch/$USER" "$HG" "$HOME" 2>&1 | tee -a "$OUT/summary.txt"
     command -v lfs >/dev/null && lfs quota -h -g "$(id -gn)" /scratch 2>&1 | tail -3 | tee -a "$OUT/summary.txt"
+    command -v lfs >/dev/null && lfs quota -gh "$(id -gn)" /appsdata 2>&1 | tail -3 | tee -a "$OUT/summary.txt"
+    if mkdir -p "$HG" 2>/dev/null && touch "$HG/.w" 2>/dev/null; then rm -f "$HG/.w"; pass "/appsdata 쓰기 가능: $HG"
+    else fail "/appsdata 쓰기 불가: $HG" "ls -ld /appsdata /appsdata/*로 그룹 경로를 찾아 HG=... 로 다시 돌리고 차선 config.json의 hg를 고친다"; fi
     for u in https://pypi.org/simple/ https://pypi.nvidia.com/ https://nvcr.io/v2/; do
         say "외부 망 $u: $(curl -s -o /dev/null -w '%{http_code}' -m 10 "$u")"; done
     [ -f "$SIF" ] && pass "SIF 있음 $SIF" || fail "SIF 없음 $SIF" "jun/prime2에서 받은 arm64 SIF를 올린다(sha256 대조) 또는 외부 망이 되면 apptainer pull --arch arm64"
-    say "다음: cd /scratch/\$USER && bash $HERE/first_hour.sh submit"
+    say "다음: cd $HG && bash $HERE/first_hour.sh submit"
     exit 0
 fi
 

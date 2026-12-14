@@ -23,7 +23,7 @@
 ```bash
 # 0) jun/prime2에서 올릴 것: sif/isaac-sim_5.1.0_arm64.sif, wheels/aarch64/, 이 폴더(env/), 프로젝트 코드·데이터
 #    (prime2 /home/user/data0/sangjun_noh/hangang_shared/ 아래, sha256은 W1 report)
-export HG=/scratch/$USER SHARED=$HG/shared
+export HG=/appsdata/$USER SHARED=$HG/shared   # 입력물·출력은 /appsdata(15일 자동 삭제 없음), sbatch 제출만 /scratch에서
 bash $SHARED/env/first_hour.sh login                        # 로그인 노드
 # 1) venv(로그인 노드에서 가능; GPU 불필요). 프로젝트당 한 번
 SIF=$SHARED/sif/isaac-sim_5.1.0_arm64.sif WHEELS=$SHARED/wheels/aarch64 \

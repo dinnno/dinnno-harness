@@ -39,7 +39,7 @@ DEFAULTS = {
     "tick_s": 30,
     "check_every_s": 60,
     "check_timeout_s": 120,
-    "idle_exit_s": 1800,
+    "idle_exit_s": 600,
     "min_segment_s": 3600,
     "end": "2026-12-31T20:00:00",
     "remote_python": "python3",
@@ -62,7 +62,7 @@ def resolve(cfg):
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
     acct = cfg.get("account") or "ACCOUNT"
-    hg = (cfg.get("hg") or "/scratch/{account}").replace("{account}", acct)
+    hg = (cfg.get("hg") or "/appsdata/{account}").replace("{account}", acct)
 
     def ex(s):
         return s.replace("{account}", acct).replace("{hg}", hg)
@@ -105,8 +105,13 @@ def end_epoch(cfg):
     return time.mktime(datetime.datetime.strptime(cfg["end"], "%Y-%m-%dT%H:%M:%S").timetuple())
 
 
-def slots_per_node(cfg):
-    return cfg["gpus_per_node"] * cfg["max_runs_per_gpu"]
+def runs_per_gpu(cfg, lane=None):
+    """칸 설정의 max_runs_per_gpu가 있으면 그것, 없으면 전역 값(12-14: 작은 run을 여럿 싣는 칸만 올린다)."""
+    return (lane or {}).get("max_runs_per_gpu") or cfg["max_runs_per_gpu"]
+
+
+def slots_per_node(cfg, lane=None):
+    return cfg["gpus_per_node"] * runs_per_gpu(cfg, lane)
 
 
 # ---------------------------------------------------------------- 파일
@@ -386,7 +391,7 @@ def sbatch_argv(cfg, lid, segment, dependency=None):
 
 
 def submit_lane(cfg, lid, segment, dependency=None):
-    """(성공, 메시지). 한강 규칙대로 /scratch 아래(root)에서 낸다."""
+    """(성공, 메시지). 한강 규칙대로 /scratch·/appsdata 아래(root)에서 낸다."""
     if os.path.exists(os.path.join(lane_dir(cfg["root"], lid), "HOLD")):
         return False, "HOLD"
     argv = sbatch_argv(cfg, lid, segment, dependency)
@@ -439,9 +444,9 @@ def plan_submissions(cfg, jobs):
     for j in jobs:
         if j["state"] in LIVE:
             by_name.setdefault(j["name"], []).append(j)
-    cap = slots_per_node(cfg)
     idle = []
     for lane in cfg["lanes"]:
+        cap = slots_per_node(cfg, lane)
         js = by_name.get("lane%d" % lane["id"], [])
         if any(j["state"] == "PENDING" for j in js):
             for p in [lane["owner"]] + lane["lend_to"]:
