@@ -93,17 +93,23 @@ pane의 모델은 사용자 지정이 우선이고, 없으면 몫의 종류로 �
 | 몫 | 모델 | `herdr agent start` 뒤에 붙이는 인자 |
 |---|---|---|
 | 시각화(플롯·뷰어·애니메이션) | claude opus, medium 기본 | `--kind claude -- --permission-mode auto --model opus --effort medium` |
-| 보통 구현·리팩터·테스트 | claude opus medium 또는 codex gpt-6-sol 우선, gpt-5.6-sol도 가능 | `--kind claude -- --permission-mode auto --model opus --effort medium` 또는 `--kind codex -- -m gpt-6-sol -c model_reasoning_effort=<e>` |
-| 매우 가벼운 치환·형식 정리 | 작업에 맞는 하위 Claude 모델 또는 codex gpt-6-luna | `--kind claude -- --permission-mode auto --model <확인한-하위-모델>` 또는 `--kind codex -- -m gpt-6-luna -c model_reasoning_effort=<e>` |
-| 선행연구 조사·deep research | codex 또는 grok. **opus 금지**. 최신·트렌디한 연구 탐색에는 grok 활용 | `--kind codex -- -m gpt-6-sol -c model_reasoning_effort=<e>` 또는 `--kind grok -- --reasoning-effort high` |
+| 보통 구현·리팩터·테스트 | claude opus medium 또는 codex **gpt-6.3-astra low** | `--kind claude -- --permission-mode auto --model opus --effort medium` 또는 `--kind codex -- -m gpt-6.3-astra -c model_reasoning_effort=low` |
+| 매우 가벼운 치환·형식 정리 | 작업에 맞는 하위 Claude 모델 또는 codex gpt-6.3-astra low | `--kind claude -- --permission-mode auto --model <확인한-하위-모델>` 또는 `--kind codex -- -m gpt-6.3-astra -c model_reasoning_effort=low` |
+| 선행연구 조사·deep research | codex gpt-6.3-astra low 또는 grok. **opus 금지**. 최신·트렌디한 연구 탐색에는 grok 활용 | `--kind codex -- -m gpt-6.3-astra -c model_reasoning_effort=low` 또는 `--kind grok -- --reasoning-effort high` |
 | 긴 맥락 판단·설계·문서 | claude opus, medium 기본 | `--kind claude -- --permission-mode auto --model opus --effort medium` |
 
 `--kind claude` 행은 `herdr agent start`를 쓰지 않고, `--` 뒤의 인자를 `dinnno claude-pane <이름> -- <인자>`로 넘긴다(§3, prime 계정).
 
 Claude opus는 medium이 기본이며, 시각화에도 xhigh를 고정하지 않는다. `opus` alias가 실제로
-Opus 5.5를 가리키는지 실행 환경에서 확인한다. GPT effort는 별도로 몫의 난이도에 맞춘다:
-단순 치환·형식 정리는 `low`나 `medium`, 보통 구현은 `high`, 설계 판단이 섞인 구현(인터페이스
-결정, 수치 안정성)은 `xhigh`. 정한 값은 §7 보고 표의 모델 열에 적는다. Grok은 CLI 기본
+Opus 5.5를 가리키는지 실행 환경에서 확인한다.
+
+**GPT(codex) pane은 gpt-6.3-astra 하나만 쓰고 effort로 나눈다(사용자 결정 2026-12-14).** gpt-6-sol·
+gpt-6-luna·gpt-5.6-sol을 pane에 쓰지 않는다. 사용자가 써 보니 sol보다 astra를 낮은 effort로 쓰는 편이
+토큰도 적고 결과도 나았다.
+- 일하는 몫(구현·리팩터·테스트·치환·조사): `low`. 막혀서 되돌아오면 그 몫만 `medium`으로 올린다.
+- 피드백·검토 몫(설계 의견, 코드·결과 검토): `medium`.
+- 중요한 검토(plan-redteam, close의 근거 확인, thesis에 닿는 판단): `high`.
+정한 값은 §7 보고 표의 모델 열에 적는다. Grok은 CLI 기본
 모델을 사용하고, 실제 사용된 모델을 확인해 보고 표에 기록한다.
 
 **Workflow 도구.** 팀장이 Claude Code이고, 몫이 파일을 쓰지 않는 병렬 검토·검증·조사(파일
@@ -204,7 +210,7 @@ herdr pane close "$ROOT"
 ```
 
 ```bash
-herdr agent start impl-loader --kind codex --pane <pane-id> -- -m gpt-6-sol -c model_reasoning_effort=high
+herdr agent start impl-loader --kind codex --pane <pane-id> -- -m gpt-6.3-astra -c model_reasoning_effort=low
 herdr agent start survey-prior --kind grok --pane <pane-id> -- --reasoning-effort high
 ```
 
@@ -324,7 +330,7 @@ pane별로 한 줄씩, 사용자가 다음에 무엇을 결정하면 되는지�
 
 | pane | 몫 | 모델 | 결과 | 검증 | pane |
 |---|---|---|---|---|---|
-| impl-loader | 로더 병목 수정 | gpt-6-sol high | 완료 | 팀장이 재실행, 1 epoch 통과 | 닫음 |
+| impl-loader | 로더 병목 수정 | gpt-6.3-astra low | 완료 | 팀장이 재실행, 1 epoch 통과 | 닫음 |
 | review-metrics | 지표 정의 검토 | opus (Opus 5.5 확인) medium | 판단 필요 | 미실행 (질문 1건) | 열어 둠 |
 | survey-prior | 최신 선행연구 조사 | grok (실제 모델 확인 후 기록) | 완료 | 출처 대조 | 닫음 |
 
