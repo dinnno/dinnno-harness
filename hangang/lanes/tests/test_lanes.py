@@ -118,6 +118,40 @@ class TestStrandedQueued(unittest.TestCase):
         self.assertEqual(self.L.sweep_orphans(self.cfg, set()), 0, "되돌린 뒤 updated가 새로워져 두 번 넣지 않는다")
 
 
+    def test_no_triple_launch(self):
+        """12-16 04:55 칸 5개가 한꺼번에 뜨며 같은 run이 3중 기동: 칸 A가 표를 가져가 running을 쓰기 전,
+        다른 칸의 고아 정리가 낡은 사본(queued·표 없음)으로 run을 다시 줄에 넣었다."""
+        old = self.L.STRANDED_S + 60
+        # (1) 가져간 표는 CLAIM_HOLD_S 동안 줄에 있는 것으로 센다
+        self.run_("held", old)
+        self.L.enqueue(self.root, "P", "held", 0)
+        fname = self.L.tickets(self.root, "P")[0][0]
+        path = self.L.claim(self.root, "P", fname, "lane17-j-node2", keep=True)
+        self.assertTrue(path and os.path.exists(path))
+        self.assertEqual(self.L.sweep_orphans(self.cfg, set()), 0, "가져간 표가 있는 run을 되돌리면 안 된다")
+        self.L.release_claim(path)
+        self.assertFalse(os.path.exists(path))
+        # (2) 사본은 queued·표 없음이지만 디스크는 이미 다른 칸이 running으로 바꿨다
+        self.run_("raced", old)
+        snap = [r for r in self.L.all_runs(self.root) if r[1] == "raced"]
+        self.L.write_json(os.path.join(self.L.run_dir(self.root, "P", "raced"), "state.json"),
+                          {"status": "running", "job_id": "1380827", "updated": time.time()})
+        with mock.patch.object(self.L, "all_runs", return_value=snap):
+            self.assertEqual(self.L.sweep_orphans(self.cfg, {"1380827"}), 0, "되돌리기 직전에 다시 읽어야 한다")
+        self.assertEqual(self.L.tickets(self.root, "P"), [])
+        # (3) 그래도 표가 둘 생겼으면 늦게 가져간 칸은 띄우지 않는다
+        import lane_runner as R
+        r = R.Runner.__new__(R.Runner)
+        r.root, r.lid, r.job = self.root, 18, "j"
+        r.ev, r.log, launched = mock.Mock(), mock.Mock(), []
+        r.launch = launched.append
+        self.assertFalse(r.launch_if_queued("P", "raced", {"name": "raced"}, "0", "0-x-raced"))
+        self.assertEqual(r.ev.call_args[1]["ev"], "stale_ticket")
+        self.run_("ok", old)
+        self.assertTrue(r.launch_if_queued("P", "ok", {"name": "ok"}, "1", "0-x-ok"))
+        self.assertEqual([x.name for x in launched], ["ok"])
+
+
 class TestCrossLaneDefer(unittest.TestCase):
     """쌓기 전에 이 run을 받을 수 있는 다른 칸의 살아 있는 runner에 빈 GPU가 있으면 양보한다(12-14 칸20)."""
     def setUp(self):

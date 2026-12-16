@@ -146,11 +146,13 @@ class Runner(object):
                 who = "lane%d-%s" % (self.lid, self.job)
                 if self.nodes > 1:
                     who += "-node%d" % self.rank
-                if g is None or not L.claim(self.root, proj, fname, who):
+                held = g is not None and L.claim(self.root, proj, fname, who, keep=True)
+                if not held:
                     continue
                 self.deferred.pop(fname, None)
-                self.launch(Run(proj, name, e, s, g))
-                started = True
+                if self.launch_if_queued(proj, name, e, g, fname):
+                    started = True
+                L.release_claim(held)
         return started
 
     def other_loads(self):
@@ -250,7 +252,7 @@ class Runner(object):
         if gpu is None:
             L.release_reclaim(self.root, owner, path)
         else:
-            self.launch(Run(owner, name, e, s, gpu))
+            self.launch_if_queued(owner, name, e, gpu, os.path.basename(path))
             os.remove(path)
         self.reclaiming = None
 
@@ -270,6 +272,18 @@ class Runner(object):
             # 한강 Lustre는 mtime을 초 단위로 기록한다. 같은 초의 새 저장물도 -newermt가 잡도록 한다.
             env["LANE_STOP_SENT_AT"] = str(int(r.stop_sent) - 1)
         return env
+
+    def launch_if_queued(self, proj, name, e, gpu, fname):
+        """표를 가져온 뒤 상태를 다시 읽어 아직 queued일 때만 띄운다. 같은 run의 표가 둘 이상 생겼으면
+        (고아 정리와 다른 칸의 경쟁) 늦게 가져간 표는 버린다(12-16 같은 run 3중 기동)."""
+        s = L.load_run(self.root, proj, name)[1]
+        if s is None or s["status"] != "queued":
+            self.ev(ev="stale_ticket", run="%s/%s" % (proj, name), ticket=fname, status=s and s["status"],
+                    job_id=s and s.get("job_id"))
+            self.log("표 %s 버림: %s/%s 이미 %s" % (fname, proj, name, s and s["status"]))
+            return False
+        self.launch(Run(proj, name, e, s, gpu))
+        return True
 
     def launch(self, r):
         s = r.s

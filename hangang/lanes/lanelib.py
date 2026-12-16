@@ -242,18 +242,33 @@ def tickets(root, proj):
     return [(f, f.split("-", 2)[2]) for f in sorted(os.listdir(d)) if not f.startswith(".")]
 
 
-def claim(root, proj, fname, who):
-    """줄 표를 원자적으로 가져온다(rename). 다른 칸이 먼저 가져갔으면 False."""
-    d = os.path.join(root, "queue", ".claimed")
+CLAIM_HOLD_S = 600   # 가져간 표를 이만큼은 "줄에 있는 것"으로 센다(가져간 뒤 running을 쓰기 전의 틈)
+
+
+def claim(root, proj, fname, who, keep=False):
+    """줄 표를 원자적으로 가져온다(rename). 다른 칸이 먼저 가져갔으면 False.
+    keep이면 가져간 표를 .claimed에 남겨 두고 그 경로를 준다. run을 띄운 뒤 release_claim으로 지운다.
+    그동안 sweep_orphans는 이 run을 "표 없는 queued"로 보지 않는다(12-16 같은 run 3중 기동)."""
+    d = os.path.join(root, "queue", ".claimed", proj)
     if not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
-    dst = os.path.join(d, "%s--%s--%s" % (proj, fname, who))
+    dst = os.path.join(d, "%s--%s" % (fname, who))
     try:
         os.rename(os.path.join(root, "queue", proj, fname), dst)
     except OSError:
         return False
+    if keep:
+        os.utime(dst, None)
+        return dst
     os.remove(dst)
     return True
+
+
+def release_claim(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def reserve_reclaim(root, proj, fname, lid, job, rank):
@@ -532,6 +547,12 @@ def ticket_names(root, proj):
     names = set(n for _, n in tickets(root, proj))
     for p in glob.glob(os.path.join(root, "queue", ".reclaim", "*", "*", "*", proj, "*")):
         names.add(os.path.basename(p).split("-", 2)[-1])
+    for p in glob.glob(os.path.join(root, "queue", ".claimed", proj, "*")):
+        try:
+            if time.time() - os.path.getmtime(p) < CLAIM_HOLD_S:
+                names.add(os.path.basename(p).rsplit("--", 1)[0].split("-", 2)[-1])
+        except OSError:
+            pass
     return names
 
 
@@ -539,15 +560,29 @@ def sweep_orphans(cfg, live_ids):
     """running인데 그 job이 더는 없는 run(노드 죽음, walltime SIGKILL)을 이어받기로 줄 앞에 되돌린다.
     queued인데 표가 없는 run(12-14 /appsdata 정지로 add·retry의 표 rename이 끊김)도 STRANDED_S 뒤 되돌린다."""
     root, n, names = cfg["root"], 0, {}
+
+    def orphan(s):
+        return s["status"] == "running" and str(s.get("job_id")) not in live_ids
+
+    def stranded(proj, name, s, fresh):
+        if not (s["status"] == "queued" and time.time() - s.get("updated", 0) > STRANDED_S and
+                not os.path.exists(os.path.join(run_dir(root, proj, name), "CANCEL"))):
+            return False
+        if fresh or proj not in names:
+            names[proj] = ticket_names(root, proj)
+        return name not in names[proj]
+
+    # all_runs는 run 수백 개를 읽는 동안의 낡은 사본이다. 그사이 다른 칸이 표를 가져가 running을 썼을 수 있으니,
+    # 되돌리기 직전에 상태와 표를 다시 읽어 같은 판정이 나올 때만 되돌린다(12-16 같은 run 3중 기동).
     for proj, name, e, s in all_runs(root):
-        if s["status"] == "running" and str(s.get("job_id")) not in live_ids:
-            requeue(root, proj, name, s, 0, "orphan(job %s 사라짐)" % s.get("job_id"), s.get("lane"))
-            n += 1
-        elif (s["status"] == "queued" and time.time() - s.get("updated", 0) > STRANDED_S and
-              not os.path.exists(os.path.join(run_dir(root, proj, name), "CANCEL"))):
-            if proj not in names:
-                names[proj] = ticket_names(root, proj)
-            if name not in names[proj]:
+        if orphan(s):
+            s = load_run(root, proj, name)[1]
+            if s and orphan(s):
+                requeue(root, proj, name, s, 0, "orphan(job %s 사라짐)" % s.get("job_id"), s.get("lane"))
+                n += 1
+        elif stranded(proj, name, s, False):
+            s = load_run(root, proj, name)[1]
+            if s and stranded(proj, name, s, True):
                 requeue(root, proj, name, s, 0, "표 없는 queued 복구")
                 n += 1
     return n
