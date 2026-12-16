@@ -42,7 +42,7 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 | `retries` | | 실패 뒤 다시 띄울 횟수(기본 1, `resume_cmd`로) |
 | `on_stop` | | 구간 끝(24h−20분): `signal`(기본, `stop_signal` 기본 USR1을 보내고 `save_check` 통과 또는 프로세스 종료까지 최대 10분 기다린 뒤 SIGKILL) 또는 `kill`(바로 SIGKILL, 주기 ckpt로 잇는 프로젝트) |
 | `save_check` | | 저장 끝 확인. 시간 안에 안 되면 SIGKILL하고 다음 구간에서 `resume_cmd`가 마지막 ckpt로 잇는다 |
-| `watch` | | `every_min`분마다 `cmd`, 종료 코드가 `stop_exit`(기본 10)이면 그 run을 끄고(`watch_stop`, 끝) 슬롯에 다음 run |
+| `watch` | | `every_min`분마다 `cmd`, 종료 코드가 `stop_exit`(기본 10)이면 그 run을 끄고(`watch_stop`, 끝) 슬롯에 다음 run. 주기는 run 단위로 센다: 재개하면 마지막 watch(`state.json`의 `last_watch_t`, 없으면 run 첫 시작)에서 `every_min` 뒤, 단 재개 뒤 `warmup_min`(기본 20, `every_min` 이하)은 기다린다 |
 | `collect` | | 이 run만의 회수 규칙(없으면 설정의 프로젝트 규칙). `include`는 out 기준 glob, `latest:<glob>`은 가장 최근 것 하나만. `when: done`은 끝난 run에서 한 번만 |
 | `out`, `hours`, `env`, `note` | | 출력 경로(cwd 기준, 회수 기준점), 예상 시간(표시용), 추가 환경변수, 메모 |
 

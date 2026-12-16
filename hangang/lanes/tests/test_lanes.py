@@ -667,6 +667,23 @@ class TestStrictLimitAndSocket(Sim):
             self.assertEqual(self.state("AnyDexRetarget", "o%d" % i)["status"], "done")
 
 
+class TestWatchAcrossResumes(unittest.TestCase):
+    """12-15 haptic-play: 재개마다 watch 타이머가 6시간으로 초기화돼, 6시간보다 자주 끊기는 run은 감시가 18시간 못 돌았다."""
+
+    def test_first_watch(self):
+        import lane_runner as R
+        w, h, now = {"every_min": 360}, 3600, 100 * 3600
+        self.assertEqual(R.first_watch({"launches": 1, "first_start": now}, w, now), now + 6 * h, "첫 실행은 그대로")
+        # 기록 없는 재개(배포 전부터 돌던 run): run 첫 시작에서 6시간이 지났으면 warmup 20분 뒤
+        self.assertEqual(R.first_watch({"launches": 4, "first_start": now - 18 * h}, w, now), now + 20 * 60)
+        # 마지막 watch 2시간 전 → 남은 4시간 뒤
+        self.assertEqual(R.first_watch({"launches": 3, "first_start": now - 30 * h, "last_watch_t": now - 2 * h}, w, now), now + 4 * h)
+        # warmup은 every_min을 넘지 않는다(짧은 주기 run)
+        self.assertEqual(R.first_watch({"launches": 2, "first_start": now - h}, {"every_min": 5}, now), now + 5 * 60)
+        self.assertEqual(R.first_watch({"launches": 2, "first_start": now - h}, w, now), now + 5 * h, "주기가 아직 안 찼으면 그 시각까지")
+        self.assertEqual(R.first_watch({"launches": 2, "first_start": now - 10 * h}, dict(w, warmup_min=45), now), now + 45 * 60)
+
+
 class TestRemoteTimeout(unittest.TestCase):
     def test_remote_limit_and_keeper_backoff(self):
         cfg = {"ssh": ["ssh", "-o", "BatchMode=yes", "hangang"], "root": "/appsdata/dev/lanes",

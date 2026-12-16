@@ -28,6 +28,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lanelib as L  # noqa: E402
 
 
+def first_watch(s, w, now):
+    """(재)시작한 run의 첫 watch 시각. 주기는 구간·선점과 상관없이 run 단위로 센다: 마지막 watch
+    (없으면 run 첫 시작)에서 every_min 뒤. 재개 직후 ckpt가 생길 warmup_min(기본 20, every_min 이하)은 기다린다."""
+    every = w["every_min"] * 60
+    if s.get("launches", 0) <= 1:   # 첫 실행
+        return now + every
+    base = s.get("last_watch_t") or s.get("first_start") or now
+    return max(now + min(w.get("warmup_min", 20) * 60, every), base + every)
+
+
 class Run(object):
     def __init__(self, proj, name, entry, state, gpu):
         self.proj, self.name, self.e, self.s, self.gpu = proj, name, entry, state, gpu
@@ -295,7 +305,7 @@ class Runner(object):
         now = time.time()
         r.next_check = now + self.cfg["check_every_s"]
         if r.e.get("watch"):
-            r.next_watch = now + r.e["watch"]["every_min"] * 60
+            r.next_watch = first_watch(s, r.e["watch"], now)
         self.runs.append(r)
         self.ev(ev="launch", run=r.key, gpu=r.gpu, launch=launch, cmd=cmd, gpu_mem_gb=r.e["gpu_mem_gb"],
                 ram_gb=r.e["ram_gb"], owner=self.lane["owner"])
@@ -352,6 +362,8 @@ class Runner(object):
             r.next_watch = now + w["every_min"] * 60
             rc = L.sh(w["cmd"], cwd=e["cwd"], env=self.check_env(r, "watch"), timeout=self.cfg["check_timeout_s"])
             self.ev(ev="watch", run=r.key, rc=rc)
+            r.s["last_watch_t"] = round(now)
+            L.save_state(self.root, r.proj, r.name, r.s)
             if rc == w["stop_exit"]:
                 return self.finish(r, "watch_stop", "watch 종료 코드 %d" % rc)
 
