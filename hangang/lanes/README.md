@@ -60,7 +60,7 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 - 멀티노드에서 줄이 비고 모든 노드에 실행 중인 run이 없으면 `idle_exit_s` 뒤 runner들이 종료한다. 다른 노드가 학습 중이면 빈 노드의 runner는 새 run을 받을 수 있게 기다린다. Slurm은 job 중 노드 일부를 반환하지 못하므로 전체 유휴일 때 job을 끝내 할당을 돌려준다.
 - jun에서 `lanectl keep`을 하나 띄워 둔다(코드·설정 올리기, 2분마다 tick, 매일 `collect_hour`시에 회수). 칸은 스스로 재제출하므로 ssh 소켓이 끊겨도 돈다. 재제출이 한도에 막히거나 job이 죽으면 keeper가 다음 tick에 다시 낸다.
 - 일일 회수는 별도 스레드에서 실행하므로 전송 중에도 tick과 상태 캐시 갱신이 계속된다. 같은 `state_dir`에서는 수동 회수와 일일 회수에 같은 잠금을 쓴다. 일일 회수가 반환한 뒤 시작일과 성공 건수를 `last_collect.json`에 쓴다. 예외로 중단되면 다음 정상 tick에 다시 시도한다. `keep --once`는 회수가 끝날 때까지 기다린다.
-- runner는 매 tick에 칸 상태 파일(단일 노드 `state.json`, 여러 노드 `state-node<rank>.json`)의 `updated`를 갱신한다. job이 살아 있어도 같은 job과 노드의 이 시각과 해당 run의 상태 갱신이 모두 `runner_stale_s`(기본 900초) 이상 멈추면 tick이 다시 확인하고 이어받기 줄 앞에 넣는다. 칸 상태가 없거나 읽히지 않으면 이 판정을 보류한다. 긴 검사나 공유 파일시스템 지연으로 살아 있는 run이 중복 실행되지 않도록 정상적인 최장 갱신 간격보다 크게 설정한다.
+- runner는 매 tick에 칸 상태 파일(단일 노드 `state.json`, 여러 노드 `state-node<rank>.json`)의 `updated`를 갱신한다. job이 살아 있어도 같은 job과 노드의 이 시각과 해당 run의 상태 갱신이 모두 `runner_stale_s`(기본 900초) 이상 멈추면 tick이 다시 확인하고 이어받기 줄 앞에 넣는다. job이 사라지거나 갱신이 멈춰 고아로 확인된 run에 `lanectl rm`의 `CANCEL` 파일이 있으면 줄에 넣지 않고 `cancelled`로 확정한다. 칸 상태가 없거나 읽히지 않으면 이 판정을 보류한다. 긴 검사나 공유 파일시스템 지연으로 살아 있는 run이 중복 실행되지 않도록 정상적인 최장 갱신 간격보다 크게 설정한다.
 - 원격 `lanectl --here` 명령은 `remote_timeout_s`(기본 240초)에 종료를 요청하고 10초 뒤 강제 종료한다. 로컬 SSH는 60초 더 기다린다. keeper의 배포나 tick이 실패하면 다음 접속 간격을 두 배씩 늘려 최대 10분까지 기다리고, 성공하면 `keeper_every_s`로 돌아간다.
 - 설정을 바꾸면 다음 원격 명령 때 한강 사본도 바뀐다(도는 job은 다음 구간부터).
 - `lanectl hold N` / `release N`: 칸 재제출을 막는다/푼다.

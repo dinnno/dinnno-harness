@@ -599,6 +599,17 @@ def sweep_orphans(cfg, live_ids):
             s = load_run(root, proj, name)[1]
             why = s and orphan(s, True)
             if why:
+                if os.path.exists(os.path.join(run_dir(root, proj, name), "CANCEL")):
+                    now = time.time()
+                    lid, job = s.get("lane"), s.get("job_id")
+                    s["run_seconds"] = s.get("run_seconds", 0) + now - s.get("started", now)
+                    s.setdefault("history", []).append([round(now), "cancelled", "lanectl rm"])
+                    s.update(status="cancelled", job_id=None, lane=None, ended=round(now))
+                    save_state(root, proj, name, s)
+                    if lid is not None:
+                        event(root, lid, ev="end", run="%s/%s" % (proj, name), job=job,
+                              status="cancelled", why="lanectl rm", gpu=s.get("gpu"), node=s.get("node"))
+                    continue
                 requeue(root, proj, name, s, 0, why, s.get("lane"))
                 n += 1
         elif stranded(proj, name, s, False):

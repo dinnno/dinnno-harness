@@ -673,6 +673,26 @@ class TestKeeperRecovery(Sim):
             worker.assert_called_once()
         self.wait(lambda: L.read_json(marker, {}).get("items") == 3, 3, keeper=False, every=0.05)
 
+    def test_cancelled_orphan(self):
+        proj, name = "AnyDexRetarget", "removed"
+        self.add(proj, name, 40)
+        L.drop_ticket(self.root, proj, name)
+        state = self.state(proj, name)
+        state.update(status="running", lane=1, job_id="42", gpu=0, started=time.time() - 90)
+        L.save_state(self.root, proj, name, state)
+        open(os.path.join(L.run_dir(self.root, proj, name), "CANCEL"), "w").close()
+        count = L.sweep_orphans(dict(self.cfg, root=self.root), set())
+        state = self.state(proj, name)
+        self.assertEqual(state["status"], "cancelled")
+        self.assertEqual(count, 0)
+        self.assertFalse(L.ticket_names(self.root, proj))
+        self.assertIsNone(state["lane"])
+        self.assertIsNone(state["job_id"])
+        self.assertEqual(state["history"][-1], [state["ended"], "cancelled", "lanectl rm"])
+        ends = [e for e in self.events() if e["ev"] == "end"]
+        self.assertEqual([(e["run"], e["status"], e["why"]) for e in ends],
+                         [(proj + "/" + name, "cancelled", "lanectl rm")])
+
     def test_dead_runner_live_job(self):
         proj = "AnyDexRetarget"
         now = time.time()
