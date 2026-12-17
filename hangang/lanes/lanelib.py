@@ -52,6 +52,7 @@ DEFAULTS = {
     "state_dir": "~/.dinnno/hangang/lanes",
     "keeper_every_s": 120,
     "collect_hour": 6,
+    "runner_stale_s": 900,
 }
 
 
@@ -557,12 +558,31 @@ def ticket_names(root, proj):
 
 
 def sweep_orphans(cfg, live_ids):
-    """running인데 그 job이 더는 없는 run(노드 죽음, walltime SIGKILL)을 이어받기로 줄 앞에 되돌린다.
+    """job이 사라졌거나 runner와 run의 갱신이 함께 멈춘 running을 이어받기로 줄 앞에 되돌린다.
     queued인데 표가 없는 run(12-14 /appsdata 정지로 add·retry의 표 rename이 끊김)도 STRANDED_S 뒤 되돌린다."""
     root, n, names = cfg["root"], 0, {}
 
-    def orphan(s):
-        return s["status"] == "running" and str(s.get("job_id")) not in live_ids
+    beats = {}
+
+    def orphan(s, fresh=False):
+        if s["status"] != "running":
+            return None
+        job = str(s.get("job_id"))
+        if job not in live_ids:
+            return "orphan(job %s 사라짐)" % job
+        # 기존 runner도 매 tick에 노드별 칸 상태를 쓴다. 읽기 실패나 다른 구간은 근거로 쓰지 않는다.
+        lid = s.get("lane")
+        cutoff = time.time() - cfg["runner_stale_s"]
+        if lid is None or max(s.get("updated", 0), s.get("started", 0)) > cutoff:
+            return None
+        if fresh or lid not in beats:
+            beats[lid] = lane_states(root, lid)
+        for st in beats[lid]:
+            if str(st.get("job_id")) != job or st.get("node") != s.get("node"):
+                continue
+            if st.get("updated") and st["updated"] <= cutoff:
+                return "orphan(job %s node %s heartbeat 중단)" % (job, s.get("node", "single"))
+        return None
 
     def stranded(proj, name, s, fresh):
         if not (s["status"] == "queued" and time.time() - s.get("updated", 0) > STRANDED_S and
@@ -577,8 +597,9 @@ def sweep_orphans(cfg, live_ids):
     for proj, name, e, s in all_runs(root):
         if orphan(s):
             s = load_run(root, proj, name)[1]
-            if s and orphan(s):
-                requeue(root, proj, name, s, 0, "orphan(job %s 사라짐)" % s.get("job_id"), s.get("lane"))
+            why = s and orphan(s, True)
+            if why:
+                requeue(root, proj, name, s, 0, why, s.get("lane"))
                 n += 1
         elif stranded(proj, name, s, False):
             s = load_run(root, proj, name)[1]

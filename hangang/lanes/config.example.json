@@ -22,6 +22,7 @@
  "save_timeout_s": 600,
  "done_grace_s": 30,
  "tick_s": 30,
+ "runner_stale_s": 900,
  "check_every_s": 60,
  "idle_exit_s": 600,
  "min_segment_s": 3600,

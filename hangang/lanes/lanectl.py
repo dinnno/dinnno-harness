@@ -15,6 +15,8 @@
 """
 import argparse
 import datetime
+import fcntl
+import threading
 import json
 import os
 import shlex
@@ -342,10 +344,36 @@ def keeper_delay(cfg, failures):
     return min(600, cfg["keeper_every_s"] * 2 ** min(failures, 10))
 
 
+def collect_locked(cfg, project, dry, day=None):
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    marker = os.path.join(cfg["state_dir"], "last_collect.json")
+    with open(os.path.join(cfg["state_dir"], "collect.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("collect 진행 중")
+        if day and L.read_json(marker, {}).get("date") == day:
+            return
+        n = do_collect(cfg, project, dry)
+        if day:
+            L.write_json(marker, {"date": day, "items": n})
+            keeper_log(cfg, "collect %d건" % n)
+
+
+def daily_collect(cfg, day):
+    try:
+        collect_locked(cfg, None, False, day)
+        return True
+    except (Exception, SystemExit) as ex:
+        keeper_log(cfg, "collect 실패: %s" % ex)
+        return False
+
+
 def cmd_keep(cfg, a):
     deployed = False
     failures = 0
-    last_collect = L.read_json(os.path.join(cfg["state_dir"], "last_collect.json"), {}).get("date")
+    worker = None
+    marker = os.path.join(cfg["state_dir"], "last_collect.json")
     keeper_log(cfg, "keeper 시작 pid %d" % os.getpid())
     while True:
         if not deployed:
@@ -357,15 +385,14 @@ def cmd_keep(cfg, a):
         ok = deployed and keeper_round(cfg)
         round_ok = ok
         today = datetime.date.today().isoformat()
-        if ok and datetime.datetime.now().hour >= cfg["collect_hour"] and last_collect != today:
-            try:
-                n = do_collect(cfg, None, False)
-                last_collect = today
-                L.write_json(os.path.join(cfg["state_dir"], "last_collect.json"), {"date": today, "items": n})
-                keeper_log(cfg, "collect %d건" % n)
-            except (SshDown, SystemExit) as ex:
-                keeper_log(cfg, "collect 실패: %s" % ex)
-                round_ok = False
+        if (ok and datetime.datetime.now().hour >= cfg["collect_hour"]
+                and (worker is None or not worker.is_alive())
+                and L.read_json(marker, {}).get("date") != today):
+            if a.once:
+                round_ok = daily_collect(cfg, today)
+            else:
+                worker = threading.Thread(target=daily_collect, args=(cfg, today), daemon=True)
+                worker.start()
         if a.once:
             return 0 if round_ok else 1
         failures = 0 if round_ok else failures + 1
@@ -417,7 +444,7 @@ def do_collect(cfg, project, dry):
 
 def cmd_collect(cfg, a):
     try:
-        do_collect(cfg, a.project, a.dry_run)
+        collect_locked(cfg, a.project, a.dry_run)
     except SshDown as ex:
         raise SystemExit(str(ex))
 

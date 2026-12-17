@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 import unittest
@@ -645,6 +646,51 @@ class TestReclaimMulti(Sim):
         self.wait(lambda: any(e["ev"] == "launch" and e["run"] == "AnyDexRetarget/owner"
                               for e in self.events()), 8, keeper=False)
         self.assertEqual(len([e for e in self.events() if e["ev"] == "preempt"]), 1)
+
+
+class TestKeeperRecovery(Sim):
+    def test_collect_does_not_block_ticks(self):
+        cfg = dict(self.cfg, collect_hour=0, keeper_every_s=1)
+        marker = os.path.join(cfg["state_dir"], "last_collect.json")
+        started, release = threading.Event(), threading.Event()
+
+        def collect(*args):
+            started.set()
+            release.wait(2)
+            return 3
+
+        def pause(_):
+            self.assertTrue(started.wait(1))
+            self.assertFalse(os.path.exists(marker))
+            if tick.call_count == 2:
+                release.set()
+                raise StopIteration
+
+        with mock.patch.object(C, "cmd_deploy"), mock.patch.object(C, "keeper_round", return_value=True) as tick, \
+                mock.patch.object(C, "do_collect", side_effect=collect) as worker, mock.patch.object(C.time, "sleep", pause):
+            with self.assertRaises(StopIteration):
+                C.cmd_keep(cfg, mock.Mock(once=False))
+            worker.assert_called_once()
+        self.wait(lambda: L.read_json(marker, {}).get("items") == 3, 3, keeper=False, every=0.05)
+
+    def test_dead_runner_live_job(self):
+        proj = "AnyDexRetarget"
+        now = time.time()
+        for rank, age in enumerate([61, 0, 61]):
+            name = "node%d" % rank
+            self.add(proj, name, 40)
+            L.drop_ticket(self.root, proj, name)
+            state = self.state(proj, name)
+            state.update(status="running", lane=1, job_id="42", node=name, started=now - 90,
+                         updated=now if rank == 2 else now - 90)
+            L.write_json(os.path.join(L.run_dir(self.root, proj, name), "state.json"), state)
+            L.write_json(os.path.join(L.lane_dir(self.root, 1), "state-node%d.json" % rank),
+                         dict(job_id="42", node=name, rank=rank, updated=now-age))
+        cfg = dict(self.cfg, root=self.root, runner_stale_s=60)
+        self.assertEqual(L.sweep_orphans(cfg, {"42"}), 1)
+        self.assertEqual(self.state(proj, "node0")["status"], "queued")
+        self.assertEqual(self.state(proj, "node1")["status"], "running")
+        self.assertEqual(L.ticket_names(self.root, proj), {"node0"})
 
 
 class TestStrictLimitAndSocket(Sim):
