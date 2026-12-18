@@ -1,0 +1,13 @@
+[Unit]
+Description=Hangang lanes keeper
+
+[Service]
+WorkingDirectory=/home/jun/Workspace/dinnno-research-wrapper/tools/dinnno-harness/hangang/lanes
+ExecStart=/usr/bin/python3 -u lanectl.py keep
+Restart=always
+RestartSec=30s
+StandardOutput=append:%h/.dinnno/hangang/lanes/keep.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

@@ -10,7 +10,9 @@
   lanes/<id>/state.json       칸 상태(job, 구간, 슬롯별 run), HOLD(있으면 재제출 안 함)
   logs/                       lane<id>-<job>.out, events-lane<id>.jsonl
 """
+from contextlib import contextmanager
 import datetime
+from decimal import Decimal
 import getpass
 import glob
 import json
@@ -20,6 +22,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,22 +153,29 @@ def retry_io(fn):
             time.sleep(wait)
 
 
+@contextmanager
+def atomic_writer(path):
+    """같은 디렉토리에 쓰고 close까지 성공해야 교체한다. keeper의 두 스레드도 임시 파일을 따로 쓴다."""
+    d = os.path.dirname(path)
+    if not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    tmp = "%s.tmp%d-%d" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w") as f:
+            yield f
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_json(path, obj):
     def once():
-        d = os.path.dirname(path)
-        if not os.path.isdir(d):
-            os.makedirs(d, exist_ok=True)
-        tmp = "%s.tmp%d" % (path, os.getpid())
-        try:
-            with open(tmp, "w") as f:
-                json.dump(obj, f, indent=1, ensure_ascii=False)
-            os.replace(tmp, path)
-        except OSError:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
+        with atomic_writer(path) as f:
+            json.dump(obj, f, indent=1, ensure_ascii=False)
     retry_io(once)
 
 
@@ -355,6 +365,13 @@ def check_entry(cfg, proj, e):
     for k, t in ENTRY_FIELDS.items():
         if k in e and not isinstance(e[k], t):
             raise SystemExit("%s 형식이 틀림" % k)
+    if "hours" in e and "max_hours" in e:
+        hours, limit = e["hours"], e["max_hours"]
+        if any(isinstance(x, bool) or not Decimal(str(x)).is_finite() for x in (hours, limit)):
+            raise SystemExit("hours와 max_hours는 유한한 숫자여야 한다")
+        minimum = Decimal(str(hours)) * Decimal("1.1")
+        if Decimal(str(limit)) < minimum:
+            raise SystemExit("max_hours는 시작·재개 시간을 포함해 최소 %s시간 필요 (hours의 110%%)" % minimum)
     if not NAME_RE.match(e["name"]):
         raise SystemExit("이름은 영숫자·._- 만: %r" % e["name"])
     if e["gpu_mem_gb"] > cfg["gpu_mem_gb"]:

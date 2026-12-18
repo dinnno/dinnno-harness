@@ -5,6 +5,7 @@
 | 파일 | 역할 |
 |---|---|
 | `lanectl.py` | CLI. jun에서 부르면 ssh(ControlMaster)로 한강 쪽 사본에 넘긴다 |
+| `lanes-keeper.service` | jun의 systemd 사용자 서비스. keeper가 종료되면 30초 뒤 재시작 |
 | `lane_runner.py` | 칸 job 한 구간: 슬롯 채우기, 산출물로 끝 판정, 구간 끝 저장·재제출 |
 | `lanelib.py` | 공용: 설정, 줄·상태 파일, 프로세스 추적, Slurm 호출, 회수 목록 |
 | `lane.sbatch` | 단일 노드는 runner를 exec, 멀티노드는 srun으로 노드마다 runner 하나 실행 |
@@ -44,7 +45,10 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 | `save_check` | | 저장 끝 확인. 시간 안에 안 되면 SIGKILL하고 다음 구간에서 `resume_cmd`가 마지막 ckpt로 잇는다 |
 | `watch` | | `every_min`분마다 `cmd`, 종료 코드가 `stop_exit`(기본 10)이면 그 run을 끄고(`watch_stop`, 끝) 슬롯에 다음 run. 주기는 run 단위로 센다: 재개하면 마지막 watch(`state.json`의 `last_watch_t`, 없으면 run 첫 시작)에서 `every_min` 뒤, 단 재개 뒤 `warmup_min`(기본 20, `every_min` 이하)은 기다린다 |
 | `collect` | | 이 run만의 회수 규칙(없으면 설정의 프로젝트 규칙). `include`는 out 기준 glob, `latest:<glob>`은 가장 최근 것 하나만. `when: done`은 끝난 run에서 한 번만 |
-| `out`, `hours`, `env`, `note` | | 출력 경로(cwd 기준, 회수 기준점), 예상 시간(표시용), 추가 환경변수, 메모 |
+| `hours`, `max_hours` | | 예상 학습 시간과 누적 실행 시간 상한. 둘 다 주면 새 `add`는 `max_hours >= hours × 1.1`일 때만 받는다 |
+| `out`, `env`, `note` | | 출력 경로(cwd 기준, 회수 기준점), 추가 환경변수, 메모 |
+
+예상 학습 시간이 8시간이면 상한은 최소 8.8시간이다. 시작과 재개, 저장에 쓸 시간이 길면 더 넉넉히 잡는다. 10%는 최소 여유이며 완주를 보장하지 않는다. `hours`만 주면 상한이 생기지 않고 `max_hours`만 주면 그대로 적용된다. 기존 run은 바뀌지 않는다. 실행 중인 runner는 다음 launch에서 entry를 다시 읽는다. timeout 뒤 `retry`해도 이전 구간의 시간이 남으므로 상한과 체크포인트를 먼저 확인한다.
 
 명령이 받는 환경변수: `CUDA_VISIBLE_DEVICES`(그 run의 GPU 하나), `LANE_OUT`, `LANE_RUN`, `LANE_PROJECT`, `LANE_LAUNCH`(fresh/resume/retry), `LANE_ATTEMPT`, `LANE_RUN_SEGMENT`, `LANE_FIRST_START`(이 run이 처음 시작한 epoch, 구간이 바뀌어도 그대로 — 체인 전체 종료 시각을 스스로 재는 프로젝트용), `LANE_SEGMENT_END`(이번 구간 저장 신호 시각), 검사 명령에는 `LANE_STOP_SENT_AT`(Lustre의 초 단위 mtime에서 같은 초에 만든 저장물도 잡도록 신호 epoch의 직전 정수 초).
 
@@ -64,3 +68,38 @@ run 항목 하나 = JSON 하나. 넣기: `lanectl add --project <프로젝트> -
 - 원격 `lanectl --here` 명령은 `remote_timeout_s`(기본 240초)에 종료를 요청하고 10초 뒤 강제 종료한다. 로컬 SSH는 60초 더 기다린다. keeper의 배포나 tick이 실패하면 다음 접속 간격을 두 배씩 늘려 최대 10분까지 기다리고, 성공하면 `keeper_every_s`로 돌아간다.
 - 설정을 바꾸면 다음 원격 명령 때 한강 사본도 바뀐다(도는 job은 다음 구간부터).
 - `lanectl hold N` / `release N`: 칸 재제출을 막는다/푼다.
+
+### jun에서 setsid keeper를 systemd로 전환
+
+1. 검토한 코드와 unit이 아래 운영 경로에 있는지 확인한다. 시작과 자동 재시작 때마다 이 경로의 코드와 설정을 한강으로 배포한다. SSH ControlMaster가 연결돼 있고 디스크에 여유가 있을 때 먼저 unit만 준비한다.
+
+   ```bash
+   cd /home/jun/Workspace/dinnno-research-wrapper/tools/dinnno-harness/hangang/lanes || exit
+   mkdir -p ~/.config/systemd/user ~/.dinnno/hangang/lanes
+   install -m 0644 lanes-keeper.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user is-active lanes-keeper.service
+   ps -eo pid,args | awk '$2=="python3" && $3=="lanectl.py" && $4=="keep" && NF==4'
+   ```
+
+2. 서비스가 이미 active면 전환을 중단한다. setsid 프로세스가 한 개일 때만 위 출력의 PID를 아래에 입력한다. `pgrep -f`는 명령 문자열이 들어간 자기 셸까지 잡을 수 있다.
+
+   ```bash
+   read -r -p '기존 setsid keeper PID: ' pid
+   readlink -f "/proc/$pid/cwd"
+   ps -p "$pid" -o pid,args
+   ps --ppid "$pid" -o pid,args
+   ```
+
+   경로가 위 운영 경로이고 명령이 정확히 `python3 lanectl.py keep`인지 다시 확인한다. 회수와 tick이 끝나 자식 프로세스가 없는 시점에 확인한 keeper PID 하나에만 SIGTERM을 보낸다. `ps -eo pid,args | awk '$2 ~ /(^|\/)python3$/ && /lanectl[.]py keep/'`로 기존 keeper가 사라졌음을 확인한 뒤에만 다음 단계로 간다.
+
+3. 서비스를 시작한다. 전환 후 수동 setsid 실행은 중단한다.
+
+   ```bash
+   systemctl --user enable --now lanes-keeper.service
+   systemctl --user status lanes-keeper.service
+   tail -n 10 ~/.dinnno/hangang/lanes/{keep,keeper}.log
+   stat ~/.dinnno/hangang/lanes/status.json
+   ```
+
+   서비스의 MainPID와 `keeper.log`의 시작 PID를 맞춰 보고 다음 정상 tick에서 캐시 갱신을 확인한다. 표준 출력과 오류는 기존 `keep.log`에 이어 쓴다. 디스크 오류가 나면 가능한 경우 `keeper.log`에 남기고 재시도한다. 디스크가 가득 차면 로그도 빠질 수 있다. 서비스 상태와 캐시 갱신 시각을 함께 확인한다. 수동 운영으로 돌아갈 때는 `systemctl --user disable --now lanes-keeper.service` 후 프로세스가 사라진 것을 확인한다.

@@ -143,20 +143,21 @@ class SshDown(RuntimeError):
     pass
 
 
-def sync_config(cfg):
+def sync_config(cfg, force=False):
     """jun 설정이 마지막으로 올린 것과 다르면 한강 사본을 먼저 바꾼다(칸 job은 다음 구간부터 새 값)."""
     import hashlib
     with open(jun_config_path(), "rb") as f:
         h = hashlib.md5(f.read()).hexdigest()
     mark = os.path.join(cfg["state_dir"], "deployed_config.md5")
-    if os.path.exists(mark) and open(mark).read() == h:
-        return
+    if not force and os.path.exists(mark):
+        with open(mark) as f:
+            if f.read() == h:
+                return
     r = subprocess.run(["rsync", "-a", "-e", ssh_e(cfg["ssh"][:-1]), jun_config_path(),
                         "%s:%s/config.json" % (host_of(cfg), cfg["root"])], stderr=subprocess.PIPE, universal_newlines=True)
     if r.returncode:
         raise SshDown("설정 올리기 실패: " + r.stderr.strip()[-200:])
-    os.makedirs(cfg["state_dir"], exist_ok=True)
-    with open(mark, "w") as f:
+    with L.atomic_writer(mark) as f:
         f.write(h)
 
 
@@ -244,9 +245,7 @@ def cmd_deploy(cfg, _a):
                  ["rsync", "-a", "-e", e, jun_config_path(), "%s:%s/config.json" % (host_of(cfg), r)]):
         if subprocess.run(argv).returncode:
             raise SshDown("deploy: rsync 실패")
-    if os.path.exists(os.path.join(cfg["state_dir"], "deployed_config.md5")):
-        os.remove(os.path.join(cfg["state_dir"], "deployed_config.md5"))
-    sync_config(cfg)
+    sync_config(cfg, force=True)
     print("올림: %s/bin, %s/config.json" % (r, r))
 
 
@@ -319,9 +318,12 @@ def cmd_status(cfg, a):
 
 
 def keeper_log(cfg, msg):
-    os.makedirs(cfg["state_dir"], exist_ok=True)
-    with open(os.path.join(cfg["state_dir"], "keeper.log"), "a") as f:
-        f.write("%s %s\n" % (time.strftime("%F %T"), msg))
+    try:
+        os.makedirs(cfg["state_dir"], exist_ok=True)
+        with open(os.path.join(cfg["state_dir"], "keeper.log"), "a") as f:
+            f.write("%s %s\n" % (time.strftime("%F %T"), msg))
+    except OSError:
+        pass  # 상태 캐시와 로그가 같은 디스크에 있다.
 
 
 def keeper_round(cfg):
@@ -380,19 +382,23 @@ def cmd_keep(cfg, a):
             try:
                 cmd_deploy(cfg, a)
                 deployed = True
-            except SshDown as ex:
+            except (SshDown, OSError) as ex:
                 keeper_log(cfg, "deploy 실패: %s" % ex)
-        ok = deployed and keeper_round(cfg)
-        round_ok = ok
-        today = datetime.date.today().isoformat()
-        if (ok and datetime.datetime.now().hour >= cfg["collect_hour"]
-                and (worker is None or not worker.is_alive())
-                and L.read_json(marker, {}).get("date") != today):
-            if a.once:
-                round_ok = daily_collect(cfg, today)
-            else:
-                worker = threading.Thread(target=daily_collect, args=(cfg, today), daemon=True)
-                worker.start()
+        try:
+            ok = deployed and keeper_round(cfg)
+            round_ok = ok
+            today = datetime.date.today().isoformat()
+            if (ok and datetime.datetime.now().hour >= cfg["collect_hour"]
+                    and (worker is None or not worker.is_alive())
+                    and L.read_json(marker, {}).get("date") != today):
+                if a.once:
+                    round_ok = daily_collect(cfg, today)
+                else:
+                    worker = threading.Thread(target=daily_collect, args=(cfg, today), daemon=True)
+                    worker.start()
+        except OSError as ex:
+            keeper_log(cfg, "tick 실패: %s" % ex)
+            round_ok = False
         if a.once:
             return 0 if round_ok else 1
         failures = 0 if round_ok else failures + 1
@@ -416,9 +422,9 @@ def do_collect(cfg, project, dry):
         if dry:
             continue
         os.makedirs(target, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", delete=False) as lst:
+        with tempfile.NamedTemporaryFile("w") as lst:
             lst.write("\n".join(it["files"]) + "\n")
-        try:
+            lst.flush()
             r = subprocess.run(["rsync", "-a", "-r", "--files-from=" + lst.name, "-e", e,
                                 "%s:%s/" % (host_of(cfg), it["src"]), target.rstrip("/") + "/"])
             if r.returncode == 255:
@@ -433,8 +439,6 @@ def do_collect(cfg, project, dry):
                     print("  %s로 보내기 실패 rc %d (stage 남김: %s)" % (host, r.returncode, target))
                     continue
                 shutil.rmtree(target)
-        finally:
-            os.remove(lst.name)
         if it["when"] == "done":
             done[key] = round(time.time())
             L.write_json(done_path, done)

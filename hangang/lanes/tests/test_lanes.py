@@ -453,7 +453,7 @@ class TestFourGpuPacking(Sim):
                                "every_min": 0.01})
         add("b4", 15, "--crash-once-at 5", retries=1)
         add("b5", 15, "--always-crash", retries=1)
-        add("b6", 1000, max_hours=0.0005)
+        add("b6", 1000, hours=0.0004, max_hours=0.0005)
         for n in ("b7", "b8", "b9", "b10", "b11", "b12"):
             add(n, 10)
         for n in ("k1", "k2", "k3"):
@@ -646,6 +646,66 @@ class TestReclaimMulti(Sim):
         self.wait(lambda: any(e["ev"] == "launch" and e["run"] == "AnyDexRetarget/owner"
                               for e in self.events()), 8, keeper=False)
         self.assertEqual(len([e for e in self.events() if e["ev"] == "preempt"]), 1)
+
+
+class TestKeeperDisk(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = dict(state_dir=tmp.name, keeper_every_s=1, collect_hour=24)
+        self.full = OSError(28, "No space left on device")
+
+    def test_tick_and_cache_recover(self):
+        path = C.cache_path(self.cfg)
+        L.write_json(path, {"old": True})
+        reply = dict(status={"new": True}, submitted=[], errors=[], orphans=[])
+
+        def pause(delay):
+            if tick.call_count == 3:
+                raise StopIteration
+            self.assertEqual(L.read_json(path), {"old": True})
+            self.assertFalse(any(".tmp" in f for f in os.listdir(self.cfg["state_dir"])))
+
+        replace = os.replace
+        def publish(tmp, dest):
+            if tick.call_count == 2:
+                raise self.full
+            replace(tmp, dest)
+
+        with mock.patch.object(C, "cmd_deploy"), mock.patch.object(L, "IO_RETRY_S", ()), \
+                mock.patch.object(C, "remote_json", side_effect=[self.full, reply, reply]) as tick, \
+                mock.patch.object(os, "replace", publish), mock.patch.object(C.time, "sleep", pause):
+            with self.assertRaises(StopIteration):
+                C.cmd_keep(self.cfg, mock.Mock(once=False))
+        self.assertTrue(L.read_json(path)["new"])
+        self.assertEqual(_read(os.path.join(self.cfg["state_dir"], "keeper.log")).count(b"Errno 28"), 2)
+
+    def test_collect_and_log_both_full(self):
+        def full_log(path, mode):
+            if path.endswith("keeper.log"):
+                raise self.full
+            return open(path, mode)
+
+        with mock.patch.object(C, "do_collect", side_effect=self.full) as collect, \
+                mock.patch.object(C, "open", side_effect=full_log):
+            self.assertFalse(C.daily_collect(self.cfg, "2026-12-18"))
+        collect.assert_called_once()
+        self.assertFalse(os.path.exists(os.path.join(self.cfg["state_dir"], "last_collect.json")))
+        with mock.patch.object(C, "do_collect", return_value=1):
+            self.assertTrue(C.daily_collect(self.cfg, "2026-12-18"))
+
+
+class TestHours(unittest.TestCase):
+    def test_add_requires_headroom(self):
+        cfg = L.resolve(dict(projects={"P": {}}, lanes=[], state_dir=".", node_ram_gb=None, gpu_mem_gb=96))
+        entry = dict(name="teacher", cmd="train", gpu_mem_gb=12, ram_gb=14, hours=8)
+        for limit in (7, 8, 8.01):
+            with self.subTest(limit=limit), self.assertRaisesRegex(SystemExit, "max_hours.*8.8"):
+                L.check_entry(cfg, "P", dict(entry, max_hours=limit))
+        self.assertEqual(L.check_entry(cfg, "P", dict(entry, max_hours=8.8))["max_hours"], 8.8)
+        self.assertNotIn("max_hours", L.check_entry(cfg, "P", entry))
+        entry.pop("hours")
+        self.assertEqual(L.check_entry(cfg, "P", dict(entry, max_hours=8))["max_hours"], 8)
 
 
 class TestKeeperRecovery(Sim):
